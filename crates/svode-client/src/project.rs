@@ -69,6 +69,10 @@ impl<K: Keys> Project<'_, K> {
     ) -> Option<Value> {
         use crate::signals::Route;
         match route {
+            Route::Attachments => {
+                evidence["spacePath"] = json!(self.space_path(address)?);
+                evidence["projectPath"] = json!(self.0.root());
+            }
             Route::Process => {
                 evidence = json!({"projectPath":self.0.root(),"ownerDirectory":self.0.artifact(evidence["ownerPath"].as_str()?).ok()?})
             }

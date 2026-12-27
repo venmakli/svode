@@ -435,7 +435,8 @@ impl ServedCopy {
                 assert_eq!(params["attempt"], request["key"]["key"]);
                 let value = json!({"status":"accepted","session":{"agent":"fixture","namespace":"acp","sessionId":"new-session"},
                     "sessionId":"fixture:new-session","turnId":"turn"});
-                *self.chat_accepted.lock().unwrap() = Some(value);
+                let previous = self.chat_accepted.lock().unwrap().replace(value);
+                assert!(previous.is_none(), "chat send was replayed");
                 // The effect exists, but the initiating renderer loses its acknowledgement.
                 return;
             }
@@ -3146,6 +3147,17 @@ async fn managed_import_uses_native_bytes_exact_copy_and_recovers_only_key() {
     .unwrap()
     .unwrap();
     assert_eq!(result["contentPath"], "Plan/README.md");
+    // A native picker may finish after A -> B -> A. Neither the replacement
+    // window nor the reopened original may receive that old source.
+    let captured = route.copy_session();
+    let _ = choose(&routes, &key_b).await;
+    let admit = || {
+        crate::attachments::managed_import::admit_import_route(&routes, "window", &key_a, captured)
+    };
+    assert!(matches!(admit(), Err(RuntimeError::AddressDenied)));
+    let reopened = choose(&routes, &key_a).await;
+    assert_ne!(reopened.copy_session(), captured);
+    assert!(matches!(admit(), Err(RuntimeError::AddressDenied)));
     assert_eq!(&*a.uploaded.lock().unwrap(), payload);
     assert!(b.uploaded.lock().unwrap().is_empty());
     assert!(a.created.lock().unwrap().is_some());

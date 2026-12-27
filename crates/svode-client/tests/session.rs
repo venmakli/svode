@@ -336,3 +336,28 @@ fn routine_dispatch_reads_the_original_key_after_restart_without_replay() {
         Err(RuntimeError::CapabilityUnavailable)
     ));
 }
+
+#[test]
+fn import_readback_never_rebinds_a_known_key_to_another_instance() {
+    use svode_client::attachments::ImportCheck;
+    let (_, mut hello) = fixture();
+    let attempt = Uuid::from_u128(41);
+    let read = ImportCheck::capture(None, Some(attempt)).unwrap();
+    assert!(matches!(
+        read.admit(&hello),
+        Err(RuntimeError::OperationOutcomeUnknown)
+    ));
+    hello.capabilities.push(Capability::AttachmentImport);
+    let key = read.admit(&hello).unwrap();
+    assert_eq!(key.instance_id, hello.instance_id);
+    assert_eq!(key.key, attempt);
+    assert!(matches!(
+        ImportCheck::capture(Some(key), Some(attempt)),
+        Err(RuntimeError::AddressDenied)
+    ));
+    hello.instance_id = Uuid::from_u128(99);
+    assert!(matches!(
+        ImportCheck::capture(Some(key), None).unwrap().admit(&hello),
+        Err(RuntimeError::OperationOutcomeUnknown)
+    ));
+}

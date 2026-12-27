@@ -303,56 +303,6 @@ impl RemoteProject {
         Ok(())
     }
 
-    fn scope_attachments_result(
-        &self,
-        value: &mut Value,
-        requested_space: Option<&str>,
-    ) -> Result<(), RuntimeError> {
-        if !self.is_external() {
-            return Ok(());
-        }
-        let owner = value.get_mut("owner").ok_or(RuntimeError::AddressDenied)?;
-        let project = owner["projectPath"]
-            .as_str()
-            .ok_or(RuntimeError::AddressDenied)?;
-        let space = owner["spacePath"]
-            .as_str()
-            .ok_or(RuntimeError::AddressDenied)?;
-        let repo = owner["repositoryPath"]
-            .as_str()
-            .ok_or(RuntimeError::AddressDenied)?;
-        if owner["spaceId"].as_str() != requested_space
-            || (!owner["spaceId"].is_null() && !owner["spaceId"].is_string())
-        {
-            return Err(RuntimeError::AddressDenied);
-        }
-        let (space_key, id) = match owner["spaceId"].as_str() {
-            None => (self.root.to_string_lossy().into_owned(), Value::Null),
-            Some(id) => {
-                let key = self
-                    .spaces
-                    .lock()
-                    .unwrap()
-                    .get(id)
-                    .cloned()
-                    .ok_or(RuntimeError::AddressDenied)?;
-                (key.clone(), json!(key))
-            }
-        };
-        let repo_key = if repo == project {
-            self.root.to_string_lossy().into_owned()
-        } else if repo == space {
-            space_key.clone()
-        } else {
-            return Err(RuntimeError::AddressDenied);
-        };
-        owner["repositoryPath"] = json!(repo_key);
-        owner["projectPath"] = json!(self.root);
-        owner["spacePath"] = json!(space_key);
-        owner["spaceId"] = id;
-        Ok(())
-    }
-
     // Schemas store a portable registered Space id. The Desktop surface
     // uses a copy-scoped Space id so equal ids in two clones cannot collide.
     fn routed_target(
@@ -648,14 +598,7 @@ impl RemoteProject {
         } else {
             None
         };
-        let attachment_space = (operation == "attachments_list")
-            .then(|| {
-                request
-                    .get("spaceId")
-                    .and_then(Value::as_str)
-                    .map(str::to_owned)
-            })
-            .flatten();
+        let attachments = svode_client::attachments::Listing::capture(declaration, &request);
         // Only a CAS write needs its input after an interrupted delivery.
         let recovery = Body::capture(operation, &request);
         let opened_id = request
@@ -774,8 +717,8 @@ impl RemoteProject {
                         return Err(error);
                     }
                 }
-                if operation == "attachments_list" {
-                    self.scope_attachments_result(&mut value, attachment_space.as_deref())?;
+                if let Some(listing) = attachments {
+                    listing.project(&project, &mut value)?;
                 }
                 value
             }

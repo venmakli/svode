@@ -39,17 +39,19 @@ pub(crate) enum ManagedImportRequest {
         operation_id: Option<uuid::Uuid>,
     },
 }
-// Device attempt cancellation only. Publication/staging remains owned by the
-// host registry; this state records no results, destination paths or host tokens.
-#[derive(Default)]
-pub(crate) struct DeviceImportAttempts(
-    std::sync::Mutex<std::collections::HashMap<(String, bool, uuid::Uuid), DeviceAttempt>>,
-);
-struct DeviceAttempt {
-    project: String,
-    flag: tokio::sync::watch::Sender<bool>,
-    started: bool,
-    created: std::time::Instant,
+use svode_client::attachments::attempts::{Attempts, Kind, Stop};
+
+pub(crate) struct DeviceImportAttempts {
+    clock: std::time::Instant,
+    attempts: std::sync::Mutex<Attempts>,
+}
+impl Default for DeviceImportAttempts {
+    fn default() -> Self {
+        Self {
+            clock: std::time::Instant::now(),
+            attempts: Default::default(),
+        }
+    }
 }
 impl DeviceImportAttempts {
     fn begin(
@@ -57,139 +59,65 @@ impl DeviceImportAttempts {
         consumer: &str,
         project: &str,
         id: uuid::Uuid,
-    ) -> Result<tokio::sync::watch::Receiver<bool>, RuntimeError> {
-        self.begin_transfer(consumer, project, id, false)
+        kind: Kind,
+    ) -> Result<Stop, RuntimeError> {
+        self.attempts
+            .lock()
+            .unwrap()
+            .begin(consumer, project, id, kind, self.clock.elapsed())?
+            .ok_or_else(svode_runtime::attachment_import::cancelled_error)
     }
-    fn begin_transfer(
-        &self,
-        consumer: &str,
-        project: &str,
-        id: uuid::Uuid,
-        chat: bool,
-    ) -> Result<tokio::sync::watch::Receiver<bool>, RuntimeError> {
-        let mut attempts = self.0.lock().unwrap();
-        attempts.retain(|_, entry| {
-            entry.started || entry.created.elapsed() < std::time::Duration::from_secs(60)
-        });
-        let key = (consumer.to_owned(), chat, id);
-        if let Some(entry) = attempts.remove(&key) {
-            if entry.started || entry.project != project {
-                attempts.insert(key, entry);
-                return Err(RuntimeError::AddressDenied);
-            }
-            return Err(svode_runtime::attachment_import::cancelled_error());
-        }
-        if attempts
-            .keys()
-            .filter(|(label, _, _)| label == consumer)
-            .count()
-            >= 32
-        {
-            return Err(RuntimeError::TransportBusy);
-        }
-        let (flag, receiver) = tokio::sync::watch::channel(false);
-        attempts.insert(
-            key,
-            DeviceAttempt {
-                project: project.into(),
-                flag,
-                started: true,
-                created: std::time::Instant::now(),
-            },
-        );
-        Ok(receiver)
-    }
-    fn cancel(&self, consumer: &str, project: &str, id: uuid::Uuid) {
-        self.cancel_transfer(consumer, project, id, false);
-    }
-    pub(crate) fn cancel_chat(&self, consumer: &str, project: &str, id: uuid::Uuid) {
-        self.cancel_transfer(consumer, project, id, true);
-    }
-    fn cancel_transfer(&self, consumer: &str, project: &str, id: uuid::Uuid, chat: bool) {
-        let mut attempts = self.0.lock().unwrap();
-        attempts.retain(|_, entry| {
-            entry.started || entry.created.elapsed() < std::time::Duration::from_secs(60)
-        });
-        let key = (consumer.to_owned(), chat, id);
-        if let Some(entry) = attempts.get(&key) {
-            if entry.project == project {
-                entry.flag.send_replace(true);
-            }
-        } else if attempts
-            .keys()
-            .filter(|(label, _, _)| label == consumer)
-            .count()
-            < 32
-        {
-            // A cancel dispatched immediately after the raw IPC can reach the
-            // executor first. Bound these short-lived pre-start cancellations.
-            attempts.insert(
-                key,
-                DeviceAttempt {
-                    project: project.into(),
-                    flag: tokio::sync::watch::channel(true).0,
-                    started: false,
-                    created: std::time::Instant::now(),
-                },
-            );
-        }
-    }
-    fn release_consumer(&self, consumer: &str) {
-        self.0.lock().unwrap().retain(|(label, _, _), entry| {
-            if label != consumer {
-                return true;
-            }
-            entry.flag.send_replace(true);
-            entry.started
-        });
-    }
-    #[cfg(test)]
-    fn finish(&self, consumer: &str, id: uuid::Uuid) {
-        self.finish_transfer(consumer, id, false);
-    }
-    fn finish_transfer(&self, consumer: &str, id: uuid::Uuid, chat: bool) {
-        self.0.lock().unwrap().remove(&(consumer.into(), chat, id));
+    pub(crate) fn cancel(&self, consumer: &str, project: &str, id: uuid::Uuid, kind: Kind) {
+        self.attempts
+            .lock()
+            .unwrap()
+            .cancel(consumer, project, id, kind, self.clock.elapsed());
     }
 }
 pub(crate) fn release_consumer(app: &AppHandle, consumer: &str) {
     app.state::<DeviceImportAttempts>()
-        .release_consumer(consumer);
+        .attempts
+        .lock()
+        .unwrap()
+        .release(consumer);
 }
 pub(crate) struct DeviceAttemptGuard {
     app: AppHandle,
     consumer: String,
     id: uuid::Uuid,
-    chat: bool,
-    flag: tokio::sync::watch::Receiver<bool>,
+    kind: Kind,
+    stop: Stop,
 }
 impl DeviceAttemptGuard {
-    pub(crate) fn begin_chat(
+    pub(crate) fn begin(
         app: &AppHandle,
         label: &str,
         project: &str,
         id: uuid::Uuid,
+        kind: Kind,
     ) -> Result<Self, RuntimeError> {
         Ok(Self {
             app: app.clone(),
             consumer: label.into(),
             id,
-            chat: true,
-            flag: app
+            kind,
+            stop: app
                 .state::<DeviceImportAttempts>()
-                .begin_transfer(label, project, id, true)?,
+                .begin(label, project, id, kind)?,
         })
     }
     pub(crate) fn cancelled(&self) -> bool {
-        *self.flag.borrow()
+        self.stop.requested()
     }
 }
 impl Drop for DeviceAttemptGuard {
     fn drop(&mut self) {
-        self.app.state::<DeviceImportAttempts>().finish_transfer(
-            &self.consumer,
-            self.id,
-            self.chat,
-        );
+        self.app
+            .state::<DeviceImportAttempts>()
+            .attempts
+            .lock()
+            .unwrap()
+            .finish(&self.consumer, self.id, self.kind);
     }
 }
 
@@ -200,13 +128,7 @@ pub(crate) fn admit_import_route(
     project: &str,
     copy_session: Option<u64>,
 ) -> Result<std::sync::Arc<crate::runtime::remote::RemoteProject>, RuntimeError> {
-    if let Some(route) = routes.window(window) {
-        if route.root_key() != project || route.copy_session() != copy_session {
-            return Err(RuntimeError::AddressDenied);
-        }
-        return Ok(route);
-    }
-    Err(RuntimeError::RuntimeUnavailable)
+    svode_client::attachments::selected(routes.window(window), project, copy_session)
 }
 
 impl ManagedImportRequest {
@@ -230,8 +152,12 @@ impl ManagedImportRequest {
                 project_path,
                 operation_id,
             } => {
-                app.state::<DeviceImportAttempts>()
-                    .cancel(label, &project_path, operation_id);
+                app.state::<DeviceImportAttempts>().cancel(
+                    label,
+                    &project_path,
+                    operation_id,
+                    Kind::Import,
+                );
                 Ok(Value::Null)
             }
             Self::Check {
@@ -249,17 +175,13 @@ impl ManagedImportRequest {
                 }
                 let route =
                     admit_import_route(&routes, window, &params.project_path, copy_session)?;
-                let attempt = DeviceAttemptGuard {
-                    app: app.clone(),
-                    consumer: label.into(),
-                    id: params.operation_id,
-                    chat: false,
-                    flag: app.state::<DeviceImportAttempts>().begin(
-                        label,
-                        &params.project_path,
-                        params.operation_id,
-                    )?,
-                };
+                let attempt = DeviceAttemptGuard::begin(
+                    app,
+                    label,
+                    &params.project_path,
+                    params.operation_id,
+                    Kind::Import,
+                )?;
                 let source = DeviceImportSource::open(&params.source_path)?;
                 // Preserve the original accepted result/key even if the
                 // renderer retired this route during publication.
@@ -407,22 +329,5 @@ mod attempt_tests {
                 {"path":"Notes/photo.png","kind":"binary"},{"path":"Notes/README.md","kind":"page"}
             ])
         );
-    }
-
-    #[test]
-    fn cancel_is_exact_and_can_precede_start() {
-        let state = DeviceImportAttempts::default();
-        let id = uuid::Uuid::new_v4();
-        let active = state.begin("window-a", "a", id).unwrap();
-        state.cancel("window-b", "a", id);
-        state.cancel("window-a", "b", id);
-        assert!(!*active.borrow());
-        state.cancel("window-a", "a", id);
-        assert!(*active.borrow());
-        state.finish("window-a", id);
-        let early = uuid::Uuid::new_v4();
-        state.cancel("window-a", "a", early);
-        assert!(state.begin("window-a", "a", early).is_err());
-        assert!(state.begin("window-b", "a", early).is_ok());
     }
 }

@@ -3,6 +3,7 @@
 pub mod active;
 pub mod agent_sessions;
 pub mod apps;
+pub mod attachments;
 pub mod content;
 pub mod flow;
 pub mod git;

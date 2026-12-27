@@ -388,7 +388,7 @@ impl RemoteProject {
         }
         if matches!(
             route,
-            Route::Project | Route::Space | Route::Membership | Route::Process
+            Route::Project | Route::Space | Route::Membership | Route::Process | Route::Attachments
         ) {
             if route == Route::Membership {
                 self.reload_spaces(client).await?;
@@ -400,13 +400,8 @@ impl RemoteProject {
             Route::Git | Route::Repository | Route::Assets | Route::Lfs
         ) {
             return Project(self).git_signal(route, &address, &name, evidence);
-        } else if route == Route::Attachments {
-            evidence["spacePath"] = json!(Project(self).space_path(&address)?);
-            evidence["projectPath"] = json!(self.root);
-        } else {
-            return None;
         }
-        Some(json!({ "name": name, "payload": evidence }))
+        None
     }
 
     async fn reload_spaces(&self, client: &ChannelClient) -> Option<()> {

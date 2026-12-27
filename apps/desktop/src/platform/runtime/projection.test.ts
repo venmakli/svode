@@ -50,6 +50,8 @@ function recipient(session: number, watching?: Promise<void>) {
         return undefined as Result;
       if (request.operation === "write_page_body" && request.type === "call")
         throw { class: "operation_outcome_unknown" };
+      if (request.type === "check_attachment_import")
+        return "confirmed" as Result;
       if (request.type === "check_outcome")
         return { status: "completed", value: "confirmed" } as Result;
       if (
@@ -253,6 +255,32 @@ test("late imports and PTY handles settle only their initiating promise", async 
     });
     expect(other.calls).toEqual([]);
   }
+});
+
+test("late cancellation and check remain bound to the captured import", async () => {
+  const owner = recipient(18);
+  const params = { projectPath: "opaque", sourcePath: "/device/private.pdf" };
+  const controller = new AbortController();
+  const pending = owner.api.invokeManagedAttachment(
+    params,
+    undefined,
+    18,
+    controller.signal,
+  );
+  const { operationId } = owner.calls[0]!.request.params as {
+    operationId: string;
+  };
+  params.projectPath = "other";
+  owner.copy.setActiveCopySession(19);
+  controller.abort();
+  owner.result.reject(new Error("IPC closed"));
+  const issue: unknown = await pending.catch((error: unknown) => error);
+  if (!(issue instanceof RuntimeCreationNeedsCheck)) throw issue;
+  expect(await issue.check()).toBe("confirmed");
+  expect(owner.calls.slice(1).map(({ request }) => request)).toEqual([
+    { type: "cancel_attachment_import", projectPath: "opaque", operationId },
+    { type: "check_attachment_import", projectPath: "opaque", operationId },
+  ]);
 });
 
 test("checking captures only original address fields and never follows a later selection", async () => {

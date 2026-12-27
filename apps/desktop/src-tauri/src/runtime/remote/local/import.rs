@@ -4,8 +4,9 @@
 use std::path::Path;
 
 use serde_json::Value;
+use svode_client::attachments;
 use svode_client::outcomes::{self, Mode};
-use svode_protocol::{Capability, OperationKey, RequestAddress, RuntimeError};
+use svode_protocol::{OperationKey, RequestAddress, RuntimeError};
 
 use super::LocalHostIntent;
 use crate::runtime::remote::{
@@ -33,22 +34,7 @@ impl RemoteRoutes {
             .await
             .map_err(|_| unknown())?;
         let channel = &host.channel;
-        let key = match (key, operation_id) {
-            (Some(key), None) if key.instance_id == channel.hello().instance_id => key,
-            (Some(_), None) => return Err(unknown()),
-            (None, Some(key)) => OperationKey {
-                instance_id: channel.hello().instance_id,
-                key,
-            },
-            _ => return Err(RuntimeError::AddressDenied),
-        };
-        if !channel
-            .hello()
-            .capabilities
-            .contains(&Capability::AttachmentImport)
-        {
-            return Err(unknown());
-        }
+        let key = attachments::ImportCheck::capture(key, operation_id)?.admit(channel.hello())?;
         tokio::time::timeout(OUTCOME_TIMEOUT, async {
             let records = host.registered_projects().await.map_err(|_| unknown())?;
             // A native folder may have been selected through a symlink alias.
@@ -78,7 +64,7 @@ impl RemoteRoutes {
                         RequestAddress::Project {
                             project: address.clone(),
                         },
-                        "attachments_import_file",
+                        attachments::IMPORT,
                         key,
                     )
                     .await

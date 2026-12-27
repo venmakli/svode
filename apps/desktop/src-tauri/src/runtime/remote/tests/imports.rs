@@ -330,7 +330,23 @@ async fn exercise(binary: PathBuf) {
             .unwrap(),
         imported
     );
+    assert_eq!(
+        route
+            .check_attachment_import(None, Some(operation))
+            .await
+            .unwrap(),
+        imported
+    );
     routes.detach_window("first");
+    assert!(matches!(
+        svode_client::attachments::readback(
+            routes.window("first"),
+            project,
+            false,
+            svode_client::attachments::attempts::Kind::Chat
+        ),
+        Err(RuntimeError::OperationOutcomeUnknown)
+    ));
     assert_eq!(
         routes
             .check_detached_local_import(project, Some(key), None)

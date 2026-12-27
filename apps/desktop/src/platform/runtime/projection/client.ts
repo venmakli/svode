@@ -69,10 +69,13 @@ function checkAddress(params: Record<string, unknown>) {
   return address;
 }
 
+type ImportAttempt = { projectPath: string; operationId: string };
+
 interface Recipient<T> {
   copySession?: number;
   selected?: () => boolean;
   send?: () => Promise<T>;
+  importAttempt?: ImportAttempt;
   owner?: "source" | "handle" | "provisioning" | "body";
 }
 
@@ -263,12 +266,13 @@ export function createCalls(
   }
 
   function invokeManagedAttachment<T>(
-    params: Record<string, unknown>,
+    params: Record<string, unknown> & { projectPath: string },
     virtualBytes: Uint8Array | undefined,
     copySession: number | undefined,
     signal?: AbortSignal,
   ): Promise<T> {
     const operationId = crypto.randomUUID();
+    const projectPath = params.projectPath;
     const request = {
       type: "managed_attachment_import",
       params: { ...params, operationId },
@@ -286,7 +290,7 @@ export function createCalls(
     const cancel = () => {
       void invokeRuntimeRequest({
         type: "cancel_attachment_import",
-        projectPath: params.projectPath,
+        projectPath,
         operationId,
       }).catch(() => undefined);
     };
@@ -294,7 +298,12 @@ export function createCalls(
     return invokeRuntimeRequest<T>(
       request,
       {},
-      { copySession, send, owner: "source" },
+      {
+        copySession,
+        send,
+        owner: "source",
+        importAttempt: { projectPath, operationId },
+      },
     ).finally(() => signal?.removeEventListener("abort", cancel));
   }
 
@@ -361,11 +370,12 @@ export function createCalls(
         new RuntimeCopySupersededError(m.runtime_error_restarted()),
       );
 
+    const { projectPath, attempt } = request;
     const cancel = () =>
       void invokeRuntimeRequest({
         type: "cancel_chat_attachments",
-        projectPath: request.projectPath,
-        attempt: request.attempt,
+        projectPath,
+        attempt,
       }).catch(() => undefined);
     signal.addEventListener("abort", cancel, { once: true });
     return invokeRuntimeRequest<T, TProgress>(
@@ -486,10 +496,32 @@ export function createCalls(
     });
   }
 
+  // The pending check retains only the original copy and attempt, never
+  // a mutable request, device file, or the active recipient's address.
+  function importCheck(attempt: ImportAttempt, error: unknown, key?: unknown) {
+    return new RuntimeCreationNeedsCheck(
+      () =>
+        invokeRuntimeRequest({
+          type: "check_attachment_import",
+          projectPath: attempt.projectPath,
+          ...(key === undefined
+            ? { operationId: attempt.operationId }
+            : { key }),
+        }),
+      error,
+    );
+  }
+
   async function invokeRuntimeRequest<T, Message = unknown>(
     request: Record<string, unknown>,
     transport: Delivery<Message> = {},
-    { copySession, selected, send, owner: recipient }: Recipient<T> = {},
+    {
+      copySession,
+      selected,
+      send,
+      owner: recipient,
+      importAttempt,
+    }: Recipient<T> = {},
   ): Promise<T> {
     const admitted = () =>
       isCurrentCopySession(copySession) && (selected?.() ?? true);
@@ -593,21 +625,8 @@ export function createCalls(
                 : undefined,
             );
           case "creation_outcome_unknown":
-            if (
-              "key" in error &&
-              request.type === "managed_attachment_import"
-            ) {
-              const params = request.params as { projectPath: string };
-              throw new RuntimeCreationNeedsCheck(
-                () =>
-                  invokeRuntimeRequest({
-                    type: "check_attachment_import",
-                    projectPath: params.projectPath,
-                    key: error.key,
-                  }),
-                error,
-              );
-            }
+            if ("key" in error && importAttempt)
+              throw importCheck(importAttempt, error, error.key);
             if ("key" in error && request.type === "call") {
               throw new RuntimeCreationNeedsCheck(
                 () =>
@@ -652,23 +671,10 @@ export function createCalls(
         }
       }
       if (
-        request.type === "managed_attachment_import" &&
+        importAttempt &&
         !(error && typeof error === "object" && "class" in error)
-      ) {
-        const params = request.params as {
-          projectPath: string;
-          operationId: string;
-        };
-        throw new RuntimeCreationNeedsCheck(
-          () =>
-            invokeRuntimeRequest({
-              type: "check_attachment_import",
-              projectPath: params.projectPath,
-              operationId: params.operationId,
-            }),
-          error,
-        );
-      }
+      )
+        throw importCheck(importAttempt, error);
       if (
         recipient === "handle" &&
         !(
