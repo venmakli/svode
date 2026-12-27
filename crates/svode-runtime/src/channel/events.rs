@@ -6,9 +6,9 @@ use tokio::runtime::Handle;
 use tokio::sync::Notify;
 
 use crate::Capability;
-use crate::framing::{Frame, MAX_PAYLOAD_LEN};
 use crate::signals::{ProjectSignal, RelocationSignal, Signal, SignalScope, SignalTarget};
 use crate::subscriptions::{SignalSubscriber, SignalSubscriptions};
+use svode_protocol::framing::Frame;
 
 use super::{ChannelError, RequestAddress, ResolvedAddress, control_frame, fits_control};
 use svode_protocol::{ServerMessage, SignalNotification};
@@ -25,8 +25,7 @@ pub(super) struct SignalQueue {
 impl SignalQueue {
     pub(super) fn push(&self, mut event: SignalNotification) {
         // The queue stores only elements that fit a single control frame.
-        // Reserve room for the signal envelope around the queued event.
-        if !serde_json::to_vec(&event).is_ok_and(|bytes| bytes.len() <= MAX_PAYLOAD_LEN - 32) {
+        if !event.fits_signal_frame() {
             event = SignalNotification::Refresh;
         }
         let mut pending = self.pending.lock().unwrap();
@@ -57,9 +56,9 @@ pub(super) fn signal_frame(event: SignalNotification) -> Result<Frame, ChannelEr
     if fits_control(&frame)? {
         Ok(frame)
     } else {
-        control_frame(&ServerMessage::Signal {
+        Ok(control_frame(&ServerMessage::Signal {
             event: SignalNotification::Refresh,
-        })
+        })?)
     }
 }
 

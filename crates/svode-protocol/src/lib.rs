@@ -1,9 +1,11 @@
 //! Transport-independent contract shared by Svode clients and servers.
 
+pub mod framing;
 mod messages;
+pub mod stream;
 pub use messages::{
-    AgentTool, ClientMessage, OperationKey, OperationOutcome, Reply, RuntimeError, ServerMessage,
-    SignalNotification, StreamQuery, Transfer,
+    AgentTool, ClientMessage, MAX_REQUESTS, OperationKey, OperationOutcome, REPLY_OK_PREFIX,
+    REPLY_OK_SUFFIX, Reply, RuntimeError, ServerMessage, SignalNotification, StreamQuery, Transfer,
 };
 
 use serde::{Deserialize, Deserializer, Serialize, de::value::StringDeserializer};

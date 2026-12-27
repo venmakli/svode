@@ -4,45 +4,21 @@ use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::sync::{Arc, Mutex, Weak};
 use std::{future::Future, pin::Pin};
 
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use serde_json::{Map, Value};
 use svode_protocol::Transfer;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore, mpsc, oneshot, watch};
 
-use crate::framing::{Frame, MAX_PAYLOAD_LEN, write_frame};
+use crate::framing::write_frame;
+use svode_protocol::framing::{Frame, MAX_PAYLOAD_LEN, decode_control};
+use svode_protocol::stream::{
+    FlowMessage, MAX_JSON_BYTES, MAX_STREAMS_PER_DIRECTION, StreamEnd, WINDOW,
+};
 
 use super::{ChannelError, control_frame};
 
-pub(super) const MAX_STREAMS: usize = 4;
-pub(super) const MAX_JSON_BYTES: usize = 64 * 1024 * 1024;
-const WINDOW: u64 = 1024 * 1024;
 const CONTROL_QUEUE: usize = 64;
-
-#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub enum StreamEnd {
-    Complete,
-    Cancelled,
-    SourceFailed,
-}
-
-#[derive(Debug, Deserialize, Serialize)]
-#[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
-enum FlowMessage {
-    #[serde(rename = "stream_credit")]
-    Credit { stream_id: u32, consumed: u64 },
-    #[serde(rename = "stream_end")]
-    End {
-        stream_id: u32,
-        offset: u64,
-        reason: StreamEnd,
-    },
-    #[serde(rename = "stream_stop")]
-    Stop { stream_id: u32 },
-    #[serde(rename = "stream_released")]
-    Released { stream_id: u32 },
-}
 
 #[derive(Default)]
 struct Sending {
@@ -196,6 +172,7 @@ impl Link {
     pub(super) fn try_send(&self, message: &impl Serialize) {
         if !self.is_closed()
             && control_frame(message)
+                .map_err(ChannelError::from)
                 .and_then(|frame| {
                     self.control
                         .try_send(Control::Frame {
@@ -212,7 +189,7 @@ impl Link {
 
     fn begin_send(self: &Arc<Self>) -> Result<Outgoing, ChannelError> {
         let mut slots = self.slots.lock().unwrap();
-        if slots.outgoing.len() >= MAX_STREAMS {
+        if slots.outgoing.len() >= MAX_STREAMS_PER_DIRECTION {
             return Err(ChannelError::TransferLimit);
         }
         let id = slots
@@ -239,7 +216,7 @@ impl Link {
         length: Option<u64>,
     ) -> Result<ByteStream, ChannelError> {
         let mut slots = self.slots.lock().unwrap();
-        if slots.incoming.len() >= MAX_STREAMS {
+        if slots.incoming.len() >= MAX_STREAMS_PER_DIRECTION {
             return Err(ChannelError::TransferLimit);
         }
         if stream_id <= slots.last_received_id {
@@ -311,15 +288,11 @@ impl Link {
                 }
                 Ok(None)
             }
-            Frame::Json(value) => match value.get("type").and_then(Value::as_str) {
-                Some("stream_credit" | "stream_end" | "stream_stop" | "stream_released") => {
-                    let control = serde_json::from_value(Value::Object(value))
-                        .map_err(|_| ChannelError::InvalidMessage)?;
-                    self.receive_control(control)?;
-                    Ok(None)
-                }
-                _ => Ok(Some(value)),
-            },
+            Frame::Json(value) if FlowMessage::recognizes(&value) => {
+                self.receive_control(decode_control(value)?)?;
+                Ok(None)
+            }
+            Frame::Json(value) => Ok(Some(value)),
         }
     }
 

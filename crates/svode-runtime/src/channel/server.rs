@@ -23,14 +23,18 @@ use crate::subscriptions::{SignalSubscriber, SignalSubscriptions};
 use crate::{Capability, ChannelRegistry, Connection, Kind, RuntimeError};
 
 use super::events::{Interests, SignalQueue};
-use super::flow::{ByteStream, MAX_JSON_BYTES};
+use super::flow::ByteStream;
 use super::{
     ChannelError, ChannelStreamProvider, CloseLink, GENERATION, Link, OperationKey,
     OperationOutcome, Rejection, RequestAddress, ResolveAddress, ResolvedAddress,
     SUPPORTED_GENERATIONS, ServerHello, StreamQuery, StreamSource, control_frame, decode,
     fits_control, read_control, reject, run_link, write_control,
 };
-use svode_protocol::{ClientMessage, Reply, ServerMessage};
+use svode_protocol::framing::{Frame, MAX_PAYLOAD_LEN};
+use svode_protocol::stream::MAX_JSON_BYTES;
+use svode_protocol::{
+    ClientMessage, MAX_REQUESTS, REPLY_OK_PREFIX, REPLY_OK_SUFFIX, Reply, ServerMessage,
+};
 
 /// The issued project stays with the accepted Work, including a keyed
 /// outcome or disconnected operation. Derived Gitlink ownership must never
@@ -46,8 +50,6 @@ async fn scope_project_work<F: std::future::Future>(
         None => call.await,
     }
 }
-
-pub(super) const MAX_REQUESTS: usize = 32;
 
 #[derive(Default)]
 pub struct ChannelResources<'a> {
@@ -367,7 +369,7 @@ impl Server<'_> {
 
     async fn dispatch(
         &self,
-        mut inbox: mpsc::Receiver<crate::framing::Frame>,
+        mut inbox: mpsc::Receiver<Frame>,
         link: &Arc<Link>,
     ) -> Result<(), ChannelError> {
         let mut active = HashMap::<u64, PendingCall>::new();
@@ -858,24 +860,24 @@ struct Replies<'a> {
 }
 
 impl Replies<'_> {
-    fn frame(self, id: u64, outcome: Reply) -> Result<crate::framing::Frame, ChannelError> {
-        control_frame(&ServerMessage::Reply {
+    fn frame(self, id: u64, outcome: Reply) -> Result<Frame, ChannelError> {
+        Ok(control_frame(&ServerMessage::Reply {
             id,
             instance_id: self.instance_id,
             outcome,
-        })
+        })?)
     }
 
     async fn encoded(self, id: u64, encoded: String) -> Result<(), ChannelError> {
-        if encoded.len() <= crate::framing::MAX_PAYLOAD_LEN {
+        if encoded.len() <= MAX_PAYLOAD_LEN {
             let value = serde_json::from_str(&encoded).map_err(crate::framing::FrameError::Json)?;
             let inline = self.frame(id, Reply::Ok { value })?;
             if fits_control(&inline)? {
                 return self.link.send(inline).await;
             }
         }
-        let prefix = br#"{"status":"ok","value":"#;
-        let suffix = b"}";
+        let prefix = REPLY_OK_PREFIX;
+        let suffix = REPLY_OK_SUFFIX;
         let length = prefix.len() + encoded.len() + suffix.len();
         let reader = Cursor::new(prefix)
             .chain(Cursor::new(encoded.into_bytes()))
@@ -894,7 +896,7 @@ impl Replies<'_> {
 
     async fn send(self, id: u64, outcome: Reply) -> Result<(), ChannelError> {
         let encoded = serde_json::to_vec(&outcome).map_err(crate::framing::FrameError::Json)?;
-        if encoded.len() <= crate::framing::MAX_PAYLOAD_LEN {
+        if encoded.len() <= MAX_PAYLOAD_LEN {
             let inline = self.frame(id, outcome)?;
             if fits_control(&inline)? {
                 return self.link.send(inline).await;

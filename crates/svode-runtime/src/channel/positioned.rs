@@ -5,25 +5,19 @@ use std::pin::Pin;
 use std::task::{Context, Poll};
 
 use futures_util::Stream;
-use serde::{Deserialize, Serialize};
-use serde_json::Value;
 use svode_protocol::StreamQuery;
+use svode_protocol::framing::Decode;
+use svode_protocol::stream::{
+    PositionedItem, RECORD_PREFIX_LEN, RecordError, StreamEnd, decode_record, encode_record,
+};
 use tokio::io::{AsyncRead, ReadBuf};
 use tokio::sync::OwnedSemaphorePermit;
 use uuid::Uuid;
 
 use crate::{Capability, Connection, RuntimeError};
 
-use super::flow::{ByteStream, MAX_JSON_BYTES, StreamEnd};
+use super::flow::ByteStream;
 use super::{ChannelClient, ChannelError, RequestAddress, ResolvedAddress};
-
-#[derive(Debug, Deserialize, Serialize)]
-#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
-pub enum PositionedItem {
-    Snapshot { position: u64, value: Value },
-    Delta { position: u64, value: Value },
-    Gap,
-}
 
 /// The registered capability opens a source for this already authorized scope.
 /// The placement applies resource authorization and owns the source lifetime.
@@ -105,16 +99,13 @@ impl AsyncRead for Records {
                 Poll::Ready(None) => return Poll::Ready(Ok(())),
                 Poll::Ready(Some(item)) => item,
             };
-            let mut bytes = vec![0; 4];
-            serde_json::to_writer(&mut bytes, &item).map_err(io::Error::other)?;
-            let length = bytes.len() - 4;
-            if length > MAX_JSON_BYTES {
-                return Poll::Ready(Err(io::Error::new(
+            let bytes = encode_record(&item).map_err(|error| match error {
+                RecordError::Json(error) => io::Error::other(error),
+                RecordError::TooLarge => io::Error::new(
                     io::ErrorKind::InvalidData,
                     "runtime item exceeds buffer budget",
-                )));
-            }
-            bytes[..4].copy_from_slice(&(length as u32).to_be_bytes());
+                ),
+            })?;
             self.record = Cursor::new(bytes);
         }
         Pin::new(&mut self.record).poll_read(cx, buffer)
@@ -195,7 +186,8 @@ impl<'a> PositionedStream<'a> {
         self.source = Some(RecordReader {
             bytes,
             chunk: VecDeque::new(),
-            record: None,
+            record: Vec::new(),
+            budget: None,
         });
         Ok(())
     }
@@ -241,50 +233,44 @@ impl<'a> PositionedStream<'a> {
 struct RecordReader {
     bytes: ByteStream,
     chunk: VecDeque<u8>,
-    record: Option<PendingRecord>,
-}
-
-struct PendingRecord {
-    length: usize,
-    data: Vec<u8>,
-    _budget: OwnedSemaphorePermit,
+    record: Vec<u8>,
+    budget: Option<OwnedSemaphorePermit>,
 }
 
 impl RecordReader {
     async fn read(&mut self) -> Result<Option<PositionedItem>, ChannelError> {
         loop {
-            if self.record.is_none() && self.chunk.len() >= 4 {
-                let mut length = [0; 4];
-                for (byte, value) in length.iter_mut().zip(self.chunk.iter().take(4).copied()) {
-                    *byte = value;
+            let needed = match decode_record(&self.record) {
+                Ok(Decode::Complete { value, .. }) => {
+                    self.record = Vec::new();
+                    self.budget.take();
+                    return Ok(Some(value));
                 }
-                let length = u32::from_be_bytes(length);
-                let budget = self.bytes.reserve_json(u64::from(length))?;
-                self.chunk.drain(..4);
-                self.record = Some(PendingRecord {
-                    length: length as usize,
-                    data: Vec::with_capacity(length as usize),
-                    _budget: budget,
-                });
-            }
-            if let Some(record) = &mut self.record {
-                let size = (record.length - record.data.len()).min(self.chunk.len());
-                record.data.extend(self.chunk.drain(..size));
-                if record.data.len() == record.length {
-                    let record = self.record.take().expect("complete record");
-                    return serde_json::from_slice(&record.data)
-                        .map(Some)
-                        .map_err(|_| ChannelError::InvalidMessage);
+                Ok(Decode::Incomplete { needed }) => needed,
+                Err(RecordError::TooLarge) => return Err(ChannelError::TransferLimit),
+                Err(RecordError::Json(_)) => {
+                    self.record = Vec::new();
+                    self.budget.take();
+                    return Err(ChannelError::InvalidMessage);
                 }
-            }
-            let Some(bytes) = self.bytes.read().await? else {
-                return if self.record.is_none() && self.chunk.is_empty() {
-                    Ok(None)
-                } else {
-                    Err(ChannelError::InvalidFlow)
-                };
             };
-            self.chunk.extend(bytes);
+            if needed > RECORD_PREFIX_LEN && self.budget.is_none() {
+                let length = needed - RECORD_PREFIX_LEN;
+                self.budget = Some(self.bytes.reserve_json(length as u64)?);
+                self.record.reserve_exact(length);
+            }
+            if self.chunk.is_empty() {
+                let Some(bytes) = self.bytes.read().await? else {
+                    return if self.record.is_empty() {
+                        Ok(None)
+                    } else {
+                        Err(ChannelError::InvalidFlow)
+                    };
+                };
+                self.chunk.extend(bytes);
+            }
+            let size = (needed - self.record.len()).min(self.chunk.len());
+            self.record.extend(self.chunk.drain(..size));
         }
     }
 }

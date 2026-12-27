@@ -20,17 +20,16 @@ use thiserror::Error;
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
 use tokio::sync::mpsc;
 
-use crate::framing::{Frame, FrameError, MAX_PAYLOAD_LEN, read_frame, write_frame};
+use crate::framing::{Frame, FrameError, read_frame, write_frame};
 use crate::identity::RuntimeHost;
 use crate::signals::SignalScope;
 use crate::{Address, Connection, RuntimeError, Scope};
 
 pub use client::ChannelClient;
-pub use flow::{ByteConfirmation, ByteStream, StreamEnd, TransferLifetime};
+pub use flow::{ByteConfirmation, ByteStream, TransferLifetime};
 use flow::{Link, Writer};
 pub use positioned::{
-    ChannelStreamProvider, ChannelUploadProvider, PositionedItem, PositionedStream, ResumePosition,
-    StreamSource,
+    ChannelStreamProvider, ChannelUploadProvider, PositionedStream, ResumePosition, StreamSource,
 };
 pub(crate) use server::serve_agent_channel;
 pub use server::{ChannelResources, serve_channel, serve_channel_with_registry};
@@ -47,8 +46,10 @@ const CONFIRM_OWNER_PROFILE: &str = "confirm_owner_profile";
 const READ_OWNER_PROFILE: &str = "read_owner_profile";
 const UPDATE_OWNER_PROFILE: &str = "update_owner_profile";
 
-/// Resource budget of one existing byte connection in either direction.
-pub const MAX_STREAMS_PER_DIRECTION: usize = flow::MAX_STREAMS;
+use svode_protocol::framing::{
+    ControlError, control_frame, decode_control as decode, fits_control,
+};
+pub use svode_protocol::stream::{MAX_STREAMS_PER_DIRECTION, PositionedItem, StreamEnd};
 
 pub use svode_protocol::{GENERATION, SUPPORTED_GENERATIONS};
 
@@ -130,7 +131,7 @@ async fn read_control<T: DeserializeOwned>(
 ) -> Result<Option<T>, ChannelError> {
     match read_frame(io).await? {
         None => Ok(None),
-        Some(Frame::Json(object)) => decode(object).map(Some),
+        Some(Frame::Json(object)) => Ok(Some(decode(object)?)),
         Some(Frame::Binary { .. }) => Err(ChannelError::InvalidMessage),
     }
 }
@@ -144,22 +145,13 @@ async fn write_control(
     Ok(())
 }
 
-fn decode<T: DeserializeOwned>(object: Map<String, Value>) -> Result<T, ChannelError> {
-    serde_json::from_value(Value::Object(object)).map_err(|_| ChannelError::InvalidMessage)
-}
-
-fn control_frame(message: &impl Serialize) -> Result<Frame, ChannelError> {
-    match serde_json::to_value(message).map_err(FrameError::Json)? {
-        Value::Object(object) => Ok(Frame::Json(object)),
-        _ => Err(ChannelError::InvalidMessage),
+impl From<ControlError> for ChannelError {
+    fn from(error: ControlError) -> Self {
+        match error {
+            ControlError::InvalidMessage => Self::InvalidMessage,
+            ControlError::Json(error) => Self::Frame(FrameError::Json(error)),
+        }
     }
-}
-
-fn fits_control(frame: &Frame) -> Result<bool, ChannelError> {
-    let Frame::Json(object) = frame else {
-        return Err(ChannelError::InvalidMessage);
-    };
-    Ok(serde_json::to_vec(object).map_err(FrameError::Json)?.len() <= MAX_PAYLOAD_LEN)
 }
 
 /// Drop all connection-owned transport resources, including if the host

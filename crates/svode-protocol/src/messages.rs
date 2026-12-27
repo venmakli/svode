@@ -72,6 +72,14 @@ pub enum SignalNotification {
     Refresh,
 }
 
+impl SignalNotification {
+    /// Reserve room for the signal envelope around a queued event.
+    pub fn fits_signal_frame(&self) -> bool {
+        serde_json::to_vec(self)
+            .is_ok_and(|bytes| bytes.len() <= crate::framing::MAX_PAYLOAD_LEN - 32)
+    }
+}
+
 #[derive(Clone, Copy, Debug, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Transfer {
@@ -207,3 +215,9 @@ pub enum Reply {
     Stream { stream_id: u32, length: Option<u64> },
     Cancelled,
 }
+
+pub const MAX_REQUESTS: usize = 32;
+
+/// A successful streamed reply wraps an already encoded value without copying it.
+pub const REPLY_OK_PREFIX: &[u8] = br#"{"status":"ok","value":"#;
+pub const REPLY_OK_SUFFIX: &[u8] = b"}";

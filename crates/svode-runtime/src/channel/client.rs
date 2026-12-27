@@ -14,12 +14,14 @@ use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinHandle;
 use uuid::Uuid;
 
-use crate::framing::{Frame, FrameError, MAX_PAYLOAD_LEN};
+use crate::framing::FrameError;
 use crate::{Capability, RuntimeError};
+use svode_protocol::MAX_REQUESTS;
+use svode_protocol::framing::{Frame, MAX_PAYLOAD_LEN};
+use svode_protocol::stream::MAX_JSON_BYTES;
 
 use super::events::SignalQueue;
-use super::flow::{ByteStream, MAX_JSON_BYTES};
-use super::server::MAX_REQUESTS;
+use super::flow::ByteStream;
 use super::{
     AgentHelloContext, AgentTool, CONFIRM_OWNER_PROFILE, ChannelError, ClientHello, CloseLink,
     GENERATION, Link, OperationKey, OperationOutcome, PositionedStream, READ_OWNER_PROFILE,
