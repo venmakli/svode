@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 
 const trace = JSON.parse(readFileSync(
-  new URL("../crates/svode-client/examples/client_parity/trace.json", import.meta.url),
+  new globalThis.URL("../crates/svode-client/examples/client_parity/trace.json", import.meta.url),
   "utf8",
 ));
 const native = readFileSync(0, "utf8").trim().split("\n");
