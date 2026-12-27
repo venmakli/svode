@@ -216,13 +216,15 @@ async fn prepared_home_retains_one_host_and_relays_catalogue_until_detached() {
         .await
         .unwrap();
         const WAIT: Duration = Duration::from_secs(5);
-        let context = || async {
+        let read_context = || async {
             let value = observer
                 .call(RequestAddress::Host, LOCAL_AUTOMATION_CONTEXT, Map::new())
-                .await
-                .unwrap();
-            serde_json::from_value::<LocalAutomationContext>(value).unwrap()
+                .await?;
+            Ok::<_, svode_runtime::channel::ChannelError>(
+                serde_json::from_value::<LocalAutomationContext>(value).unwrap(),
+            )
         };
+        let context = || async { read_context().await.unwrap() };
         let next_registry_signal = |signal: Option<Value>| {
             signal == Some(json!({"name": "projects:changed", "payload": null}))
         };
@@ -283,7 +285,16 @@ async fn prepared_home_retains_one_host_and_relays_catalogue_until_detached() {
         // Even outstanding read-only route clones cannot retain a dead
         // app lifecycle connection after the explicit detach.
         tokio::time::timeout(WAIT, async {
-            while context().await.active_connections != 0 {
+            loop {
+                match read_context().await {
+                    Ok(state) if state.active_connections == 0 => break,
+                    // The observer can race peer shutdown. While the hold is
+                    // live, the unverified registry above must still be denied.
+                    Err(svode_runtime::channel::ChannelError::Operation(
+                        RuntimeError::AddressDenied,
+                    )) => {}
+                    other => panic!("unexpected context during Home detach: {other:?}"),
+                }
                 tokio::time::sleep(Duration::from_millis(20)).await;
             }
         })
