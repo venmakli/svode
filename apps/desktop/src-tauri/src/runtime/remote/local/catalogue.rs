@@ -154,7 +154,7 @@ impl RemoteRoutes {
             Some(host) => host,
             None => Arc::new(self.local_host(LocalHostIntent::JoinOnly).await?),
         };
-        if host.channel.hello().machine.id != machine || host.channel.hello().caller != caller {
+        if host.channel.hello().machine.id != machine || host.channel.caller_identity() != caller {
             return Err(RuntimeError::AddressDenied);
         }
         host.validated_registered_projects().await
@@ -169,8 +169,8 @@ impl RemoteRoutes {
     ) -> Result<Arc<RemoteProject>, RuntimeError> {
         let host = self.local_host(LocalHostIntent::JoinOnly).await?;
         let context = CopyContext::Client {
-            machine: host.channel.hello().machine.clone(),
-            caller: host.channel.hello().caller,
+            machine: host.channel.machine_identity(),
+            caller: host.channel.caller_identity(),
             registered: Some(host.validated_registered_projects().await?),
         };
         let record = context.local_path(path)?;

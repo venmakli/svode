@@ -2,7 +2,6 @@
 
 use std::path::{Path, PathBuf};
 
-use serde::{Deserialize, Serialize};
 use svode_core::git::{
     state::GitRuntime,
     version_context::{AuthorSource, VersionWork},
@@ -10,7 +9,6 @@ use svode_core::git::{
 use svode_core::page::{PageSourceError, ResolvedSpaceTarget, resolve_space_target};
 use svode_core::project::registry::{self, ProjectRegistry, RegistryEntry, RegistryError};
 use svode_core::runtime::identity::{IdentityError, ProfileSnapshot, RuntimeIdentity};
-use uuid::Uuid;
 
 use crate::outcomes::OperationOutcomes;
 use crate::{Connection, Kind, Projection, RuntimeError};
@@ -18,12 +16,7 @@ use crate::{Connection, Kind, Projection, RuntimeError};
 mod host_work;
 pub use host_work::AcceptedHostWorkWitness;
 
-#[derive(Clone, Debug, Deserialize, PartialEq, Eq, Hash, Serialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct ProjectAddress {
-    pub machine_id: Uuid,
-    pub project_id: String,
-}
+pub use svode_protocol::ProjectAddress;
 
 #[derive(Debug, thiserror::Error)]
 pub enum ProjectAddressError {
@@ -245,7 +238,7 @@ mod tests {
                 .register_owner_device(
                     &config,
                     DeviceIdentity {
-                        id: Uuid::new_v4(),
+                        id: uuid::Uuid::new_v4(),
                         name: name.into(),
                     },
                 )

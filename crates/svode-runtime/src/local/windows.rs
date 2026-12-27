@@ -686,7 +686,7 @@ mod tests {
         for client in [&first, &second] {
             assert_eq!(client.hello().projection, Projection::Interface);
             assert_eq!(client.hello().instance_id, host.identity().instance_id);
-            assert_eq!(client.hello().caller, host.identity().owner());
+            assert_eq!(client.caller_identity(), host.identity().owner());
             assert!(client.hello().capabilities.is_empty());
         }
 

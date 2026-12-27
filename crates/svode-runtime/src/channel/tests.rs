@@ -370,7 +370,7 @@ async fn owner_profile_readback_and_edits_are_host_scoped() {
         assert_eq!(fixture.runtime.caller_author_profile(&local).unwrap(), None);
         let remote = Connection::authenticated_owner_device(
             crate::Projection::Interface,
-            second.hello().caller,
+            second.caller_identity(),
         );
         assert_eq!(
             fixture.runtime.caller_author_profile(&remote).unwrap(),
@@ -443,9 +443,9 @@ async fn handshake_and_registry_replies_roundtrip_on_the_same_channel() {
         .unwrap();
         let welcome = client.hello();
         assert_eq!(welcome.generation, GENERATION);
-        assert_eq!(welcome.machine, identity.machine);
+        assert_eq!(welcome.machine, super::identity::machine(&identity.machine));
         assert_eq!(welcome.instance_id, identity.instance_id);
-        assert_eq!(welcome.caller, identity.owner());
+        assert_eq!(welcome.caller, super::identity::caller(identity.owner()));
         assert_eq!(welcome.projection, Projection::Interface);
         assert_eq!(welcome.build, "runtime-build");
         assert_eq!(welcome.capabilities, [Capability::Attachments]);
@@ -605,7 +605,7 @@ async fn hello_class_cannot_acquire_another_projection_or_participant() {
             .await
             .unwrap();
         assert_eq!(client.hello().projection, Projection::Agent);
-        assert_eq!(client.hello().caller, caller);
+        assert_eq!(client.caller_identity(), caller);
         assert!(client.hello().capabilities.is_empty());
         assert!(matches!(
             client
@@ -712,12 +712,12 @@ async fn stale_instance_replies_are_discarded_and_current_replies_match_request_
                 &mut server,
                 &ServerMessage::Welcome(ServerHello {
                     generation: GENERATION,
-                    machine: identity.machine.clone(),
+                    machine: super::identity::machine(&identity.machine),
                     instance_id: identity.instance_id,
                     build: "test-runtime".into(),
                     capabilities: vec![Capability::Attachments],
                     projection: Projection::Interface,
-                    caller: identity.owner(),
+                    caller: super::identity::caller(identity.owner()),
                 }),
             )
             .await

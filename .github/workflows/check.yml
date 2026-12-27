@@ -47,6 +47,16 @@ jobs:
         working-directory: apps/desktop
         run: bun test tests
 
+  protocol:
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v6
+      - uses: dtolnay/rust-toolchain@1.97.0
+        with:
+          targets: wasm32-unknown-unknown
+      - run: cargo check --locked -p svode-protocol
+      - run: cargo check --locked -p svode-protocol --target wasm32-unknown-unknown
+
   rust:
     runs-on: ubuntu-22.04
     steps:

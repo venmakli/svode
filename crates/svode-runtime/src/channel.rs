@@ -3,6 +3,7 @@
 mod client;
 mod events;
 mod flow;
+mod identity;
 mod messages;
 pub(crate) mod owner_profile;
 mod positioned;
@@ -30,11 +31,8 @@ pub use client::ChannelClient;
 pub use events::SignalNotification;
 pub use flow::{ByteConfirmation, ByteStream, StreamEnd, TransferLifetime};
 use flow::{Link, Writer};
+pub use messages::AgentTool;
 use messages::ServerMessage;
-pub use messages::{
-    AgentHelloContext, AgentTool, ClientClass, ClientHello, Generations, Rejection, RequestAddress,
-    ServerHello, ShortTopologyContext,
-};
 #[cfg(test)]
 use messages::{ClientMessage, Reply};
 pub use positioned::{
@@ -43,6 +41,10 @@ pub use positioned::{
 };
 pub(crate) use server::serve_agent_channel;
 pub use server::{ChannelResources, serve_channel, serve_channel_with_registry};
+pub use svode_protocol::{
+    AgentHelloContext, ClientClass, ClientHello, Generations, MachineIdentity, Rejection,
+    RequestAddress, ServerHello, ShortTopologyContext,
+};
 
 const CONFIRM_OWNER_PROFILE: &str = "confirm_owner_profile";
 const READ_OWNER_PROFILE: &str = "read_owner_profile";
@@ -51,11 +53,7 @@ const UPDATE_OWNER_PROFILE: &str = "update_owner_profile";
 /// Resource budget of one existing byte connection in either direction.
 pub const MAX_STREAMS_PER_DIRECTION: usize = flow::MAX_STREAMS;
 
-pub const GENERATION: u16 = 1;
-pub const SUPPORTED_GENERATIONS: Generations = Generations {
-    min: GENERATION,
-    max: GENERATION,
-};
+pub use svode_protocol::{GENERATION, SUPPORTED_GENERATIONS};
 
 #[derive(Debug, Error)]
 pub enum ChannelError {
@@ -191,7 +189,18 @@ pub enum ResolvedAddress {
     ManagedAgentProject,
 }
 
-impl RequestAddress {
+trait ResolveAddress {
+    fn scope(&self) -> Scope;
+    async fn resolve(
+        &self,
+        scope: Scope,
+        runtime: &Arc<RuntimeHost>,
+        caller: &Connection,
+        may_serve: impl Fn(&Connection, &RequestAddress, &RegistryEntry) -> bool,
+    ) -> Result<ResolvedAddress, RuntimeError>;
+}
+
+impl ResolveAddress for RequestAddress {
     fn scope(&self) -> Scope {
         match self {
             Self::Host => Scope::Host,

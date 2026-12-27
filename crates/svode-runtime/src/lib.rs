@@ -63,12 +63,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use svode_core::runtime::identity::CallerIdentity;
 
-#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, Hash, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub enum Projection {
-    Interface,
-    Agent,
-}
+pub use svode_protocol::{Capability, Projection};
 
 /// The accepting host, not request parameters, establishes the author source.
 /// Local Desktop and local service calls retain Git config precedence.
@@ -210,55 +205,6 @@ impl Connection {
     pub fn identity(&self) -> CallerIdentity {
         self.identity
     }
-}
-
-#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub enum Capability {
-    Pages,
-    Collections,
-    Index,
-    AgentSessions,
-    AgentDelegation,
-    /// Per-client activation, separate from read-only delegation streams.
-    AgentDelegationActivation,
-    Terminals,
-    AppProcess,
-    AppManifest,
-    Attachments,
-    ContentSource,
-    AttachmentImport,
-    SessionAttachments,
-    DeviceAgents,
-    LocalAgentSignIn,
-    AgentContext,
-    Actors,
-    Routines,
-    /// A Desktop client may opt in to keyed restart confirmation.
-    RoutineRestartConfirmation,
-    RoutineDefinitions,
-    Projects,
-    Spaces,
-    ProjectDetails,
-    LocalProjectOpen,
-    ProjectCatalogue,
-    LocalAutomationHold,
-    LocalMcpActiveContext,
-    ProjectSelection,
-    ProjectRemoval,
-    ProjectProvisioning,
-    OwnerIdentity,
-    Lifecycle,
-    Git,
-    RepositoryAccess,
-    Storage,
-    Variables,
-    Navigation,
-    NavigationExpansion,
-    PersonalViewQuery,
-    Mcp,
-    /// The Agent projection's served catalog, not Interface MCP settings.
-    AgentTools,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

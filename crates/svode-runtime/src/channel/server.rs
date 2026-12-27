@@ -27,9 +27,9 @@ use super::flow::{ByteStream, MAX_JSON_BYTES};
 use super::messages::{ClientMessage, Reply, ServerMessage};
 use super::{
     ChannelError, ChannelStreamProvider, CloseLink, GENERATION, Link, OperationKey,
-    OperationOutcome, Rejection, RequestAddress, ResolvedAddress, SUPPORTED_GENERATIONS,
-    ServerHello, StreamQuery, StreamSource, control_frame, decode, fits_control, read_control,
-    reject, run_link, write_control,
+    OperationOutcome, Rejection, RequestAddress, ResolveAddress, ResolvedAddress,
+    SUPPORTED_GENERATIONS, ServerHello, StreamQuery, StreamSource, control_frame, decode,
+    fits_control, read_control, reject, run_link, write_control,
 };
 
 /// The issued project stays with the accepted Work, including a keyed
@@ -204,7 +204,7 @@ async fn serve_channel_inner<R: Borrow<ChannelRegistry>, F: std::future::Future<
         match tokio::task::spawn_blocking(move || {
             runtime
                 .identity()
-                .register_owner_device(runtime.config_dir(), device)
+                .register_owner_device(runtime.config_dir(), super::identity::native_device(device))
         })
         .await
         {
@@ -259,15 +259,18 @@ async fn serve_channel_inner<R: Borrow<ChannelRegistry>, F: std::future::Future<
     }
     let hello = ServerHello {
         generation: GENERATION,
-        machine: identity.machine.clone(),
+        machine: super::identity::machine(&identity.machine),
         instance_id: identity.instance_id,
         build: build.to_owned(),
         capabilities,
         projection: connection.projection(),
-        caller: connection.identity(),
+        caller: super::identity::caller(connection.identity()),
     };
     let welcome = match registered {
-        Some((_, profile)) => ServerMessage::OwnerWelcome { hello, profile },
+        Some((_, profile)) => ServerMessage::OwnerWelcome {
+            hello,
+            profile: profile.map(super::identity::profile),
+        },
         None => ServerMessage::Welcome(hello),
     };
     write_control(&mut io, &welcome).await?;

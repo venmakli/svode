@@ -1,0 +1,9 @@
+[package]
+name = "svode-protocol"
+version = "0.0.1"
+edition = "2024"
+description = "Portable wire contract for the Svode runtime channel."
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+uuid = { version = "1", features = ["serde"] }

@@ -297,7 +297,7 @@ impl LocalControl {
                 .map_err(LocalError::Task)??;
         let hello = client.hello();
         if hello.machine.id != machine.id
-            || hello.caller != caller
+            || client.caller_identity() != caller
             || hello.projection != Projection::Interface
         {
             return Err(ControlError::UnknownOwner);

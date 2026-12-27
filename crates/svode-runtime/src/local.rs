@@ -344,7 +344,7 @@ mod tests {
 
     async fn assert_agent(client: &ChannelClient, host: &RuntimeHost) {
         assert_eq!(client.hello().projection, Projection::Agent);
-        assert_eq!(client.hello().caller, host.identity().owner());
+        assert_eq!(client.caller_identity(), host.identity().owner());
         assert_eq!(client.hello().instance_id, host.identity().instance_id);
         assert!(client.hello().capabilities.is_empty());
         for operation in ["attachments_list", "get_svode_guide", "write_page"] {

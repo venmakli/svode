@@ -1,126 +1,15 @@
 use super::events::SignalNotification;
 use super::flow::Transfer;
 use super::positioned::StreamQuery;
-use serde::{Deserialize, Deserializer, Serialize, de::value::StringDeserializer};
+use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
-use svode_core::runtime::identity::{
-    CallerIdentity, DeviceIdentity, MachineIdentity, ParticipantProfile,
+use svode_protocol::{
+    AgentHelloContext, ClientHello, DeviceIdentity, ParticipantProfile, Rejection, RequestAddress,
+    ServerHello,
 };
 use uuid::Uuid;
 
-use crate::{
-    Capability, Projection, RuntimeError, identity::ProjectAddress, outcomes::OperationKey,
-};
-
-#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
-#[serde(deny_unknown_fields)]
-pub struct Generations {
-    pub min: u16,
-    pub max: u16,
-}
-
-impl Generations {
-    pub(crate) fn includes(self, generation: u16) -> bool {
-        (self.min..=self.max).contains(&generation)
-    }
-}
-
-#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ClientClass {
-    Desktop,
-    Web,
-    AgentBridge,
-    Cli,
-}
-
-#[derive(Debug, Deserialize, Serialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct ClientHello {
-    pub generations: Generations,
-    pub client_class: ClientClass,
-    pub build: String,
-}
-
-/// Frozen launch inputs of an OS-local Agent client. The token is
-/// intentionally omitted from diagnostics; only the private R2 handshake
-/// can carry it, never an ordinary tool argument.
-#[derive(Clone, Default, Deserialize, Serialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct AgentHelloContext {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub managed_token: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub project_path: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub caller_cwd: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub short_topology: Option<ShortTopologyContext>,
-}
-
-/// The short CLI or headless MCP topology route has already selected
-/// its target. In particular, an unbound session must stay unbound here.
-#[derive(Clone, Deserialize, Serialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct ShortTopologyContext {
-    pub session: bool,
-    pub target: Option<crate::mcp::context::ActiveProjectContext>,
-}
-
-impl std::fmt::Debug for AgentHelloContext {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("AgentHelloContext")
-            .field(
-                "managed",
-                &self
-                    .managed_token
-                    .as_ref()
-                    .is_some_and(|token| !token.is_empty()),
-            )
-            .finish_non_exhaustive()
-    }
-}
-
-#[derive(Debug, Deserialize, Serialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct ServerHello {
-    pub generation: u16,
-    pub machine: MachineIdentity,
-    pub instance_id: Uuid,
-    pub build: String,
-    #[serde(deserialize_with = "known_capabilities")]
-    pub capabilities: Vec<Capability>,
-    pub projection: Projection,
-    pub caller: CallerIdentity,
-}
-
-fn known_capabilities<'de, D: Deserializer<'de>>(
-    deserializer: D,
-) -> Result<Vec<Capability>, D::Error> {
-    let names = Vec::<String>::deserialize(deserializer)?;
-    Ok(names
-        .into_iter()
-        .filter_map(|name| Capability::deserialize(StringDeserializer::<D::Error>::new(name)).ok())
-        .collect())
-}
-
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
-#[serde(
-    tag = "scope",
-    rename_all = "snake_case",
-    rename_all_fields = "camelCase",
-    deny_unknown_fields
-)]
-pub enum RequestAddress {
-    Host,
-    Project {
-        project: ProjectAddress,
-    },
-    Space {
-        project: ProjectAddress,
-        space_id: Option<String>,
-    },
-}
+use crate::{Capability, RuntimeError, outcomes::OperationKey};
 
 /// The exact catalogue and addresses issued by the accepting Agent owner.
 #[derive(Debug, Deserialize, Serialize)]
@@ -220,24 +109,6 @@ pub(crate) enum ServerMessage {
     },
 }
 
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
-#[serde(tag = "code", rename_all = "snake_case", deny_unknown_fields)]
-pub enum Rejection {
-    HandshakeRequired,
-    InvalidMessage,
-    InvalidGenerations,
-    IncompatibleGenerations {
-        client: Generations,
-        runtime: Generations,
-    },
-    OwnerIdentityUnavailable,
-    InvalidOwnerDevice,
-    MachineChanged {
-        expected: Uuid,
-        actual: Uuid,
-    },
-}
-
 #[derive(Debug, Deserialize, Serialize)]
 #[serde(tag = "status", rename_all = "snake_case", deny_unknown_fields)]
 pub(crate) enum Reply {
@@ -269,5 +140,47 @@ mod tests {
             hello.capabilities,
             [Capability::Pages, Capability::ProjectCatalogue]
         );
+    }
+
+    use svode_protocol::{
+        ActiveProjectContext, ClientClass, SUPPORTED_GENERATIONS, ShortTopologyContext,
+    };
+
+    #[test]
+    fn private_agent_handshake_keeps_the_frozen_target_and_redacts_diagnostics() {
+        let secret = Uuid::new_v4().to_string();
+        let message = ClientMessage::AgentHello {
+            hello: ClientHello {
+                client_class: ClientClass::AgentBridge,
+                generations: SUPPORTED_GENERATIONS,
+                build: "fixture".into(),
+            },
+            context: AgentHelloContext {
+                managed_token: Some(secret.clone()),
+                project_path: Some("project".into()),
+                caller_cwd: Some("cwd".into()),
+                short_topology: Some(ShortTopologyContext {
+                    session: true,
+                    target: Some(ActiveProjectContext {
+                        project_path: "selected".into(),
+                        active_space_id: Some("space".into()),
+                        active_space_path: "selected/space".into(),
+                    }),
+                }),
+            },
+        };
+        let encoded = serde_json::to_value(message).unwrap();
+        assert_eq!(
+            encoded["context"],
+            serde_json::json!({
+                "managedToken": secret, "projectPath": "project", "callerCwd": "cwd",
+                "shortTopology": {"session": true, "target": {
+                    "projectPath": "selected", "activeSpaceId": "space", "activeSpacePath": "selected/space"
+                }}
+            })
+        );
+        let decoded: ClientMessage = serde_json::from_value(encoded.clone()).unwrap();
+        assert!(!format!("{decoded:?}").contains(&secret));
+        assert_eq!(serde_json::to_value(decoded).unwrap(), encoded);
     }
 }

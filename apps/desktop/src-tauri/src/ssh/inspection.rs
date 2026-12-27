@@ -1024,7 +1024,7 @@ async fn run_attempt(
                         ConnectError::Ssh(error) => error,
                         ConnectError::Channel(error) => SshError::channel(error),
                     })?;
-                channel.hello().machine.clone()
+                channel.machine_identity()
             }
         };
         if *session.cancel.borrow() {
@@ -1122,7 +1122,7 @@ async fn run_attempt(
                     .await
                 {
                     Ok(channel) => {
-                        let machine = channel.hello().machine.clone();
+                        let machine = channel.machine_identity();
                         let app = app.clone();
                         let addr = address.to_owned();
                         let persisted = machine.clone();

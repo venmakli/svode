@@ -110,7 +110,7 @@ impl ChannelClient {
             &mut io,
             &ClientMessage::OwnerHello {
                 hello,
-                device,
+                device: super::identity::device(device),
                 expected_machine_id,
             },
         )
@@ -143,7 +143,11 @@ impl ChannelClient {
                 actual: hello.machine.id,
             }));
         }
-        Ok(Self::start(io, hello, profile))
+        Ok(Self::start(
+            io,
+            hello,
+            profile.map(super::identity::native_profile),
+        ))
     }
 
     fn start(
@@ -211,6 +215,22 @@ impl ChannelClient {
         &self.hello
     }
 
+    pub fn caller_identity(&self) -> svode_core::runtime::identity::CallerIdentity {
+        let caller = self.hello.caller;
+        svode_core::runtime::identity::CallerIdentity {
+            participant_id: caller.participant_id,
+            device_id: caller.device_id,
+        }
+    }
+
+    pub fn machine_identity(&self) -> svode_core::runtime::identity::MachineIdentity {
+        let machine = &self.hello.machine;
+        svode_core::runtime::identity::MachineIdentity {
+            id: machine.id,
+            name: machine.name.clone(),
+        }
+    }
+
     pub fn owner_profile_at_handshake(&self) -> Option<&ParticipantProfile> {
         self.owner_profile.as_ref()
     }
@@ -222,18 +242,25 @@ impl ChannelClient {
         if !self.hello.capabilities.contains(&Capability::OwnerIdentity) {
             return Err(ChannelError::Operation(RuntimeError::CapabilityUnavailable));
         }
-        let params = Map::from_iter([("profile".to_owned(), serde_json::json!(profile))]);
+        let params = Map::from_iter([(
+            "profile".to_owned(),
+            serde_json::json!(super::identity::profile(profile.clone())),
+        )]);
         let saved = self
             .call(RequestAddress::Host, CONFIRM_OWNER_PROFILE, params)
             .await?;
-        serde_json::from_value(saved).map_err(|_| ChannelError::InvalidMessage)
+        serde_json::from_value(saved)
+            .map(super::identity::native_profile)
+            .map_err(|_| ChannelError::InvalidMessage)
     }
 
     pub async fn read_owner_profile(&self) -> Result<ProfileSnapshot, ChannelError> {
         let result = self
             .call(RequestAddress::Host, READ_OWNER_PROFILE, Map::new())
             .await?;
-        serde_json::from_value(result).map_err(|_| ChannelError::InvalidMessage)
+        serde_json::from_value(result)
+            .map(super::identity::native_snapshot)
+            .map_err(|_| ChannelError::InvalidMessage)
     }
 
     pub async fn update_owner_profile(
@@ -246,12 +273,17 @@ impl ChannelClient {
                 "expectedRevision".to_owned(),
                 serde_json::json!(expected_revision),
             ),
-            ("profile".to_owned(), serde_json::json!(profile)),
+            (
+                "profile".to_owned(),
+                serde_json::json!(super::identity::profile(profile.clone())),
+            ),
         ]);
         let result = self
             .call(RequestAddress::Host, UPDATE_OWNER_PROFILE, params)
             .await?;
-        serde_json::from_value(result).map_err(|_| ChannelError::InvalidMessage)
+        serde_json::from_value(result)
+            .map(super::identity::native_mutation)
+            .map_err(|_| ChannelError::InvalidMessage)
     }
 
     pub async fn call(

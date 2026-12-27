@@ -685,7 +685,7 @@ async fn verify_projects(
     paths: &[PathBuf],
 ) -> Result<()> {
     if client.hello().machine.id != runtime.identity().machine.id
-        || client.hello().caller != runtime.identity().owner()
+        || client.caller_identity() != runtime.identity().owner()
     {
         return Err("The running runtime did not authenticate this installation".into());
     }

@@ -448,7 +448,7 @@ async fn actual_windows_server_admits_exact_copies_and_recovers_only_after_owner
         let old = client.hello().instance_id;
         let other_client = control.join_only().await.unwrap().unwrap();
         assert_eq!(other_client.hello().instance_id, old);
-        assert_eq!(client.hello().caller, host.identity().owner());
+        assert_eq!(client.caller_identity(), host.identity().owner());
         assert_eq!(client.hello().machine.id, host.identity().machine.id);
         assert_eq!(client.hello().projection, Projection::Interface);
         assert_eq!(control.status().await.unwrap().unwrap().guarantees.supervisor, Supervisor::Foreground);

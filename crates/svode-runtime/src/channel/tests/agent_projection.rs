@@ -275,7 +275,7 @@ async fn prepared_agent_r2_calls_cannot_cross_projection_or_acquire_ui_controls(
                 .await
                 .unwrap();
                 assert_eq!(client.hello().projection, Projection::Agent);
-                assert_eq!(client.hello().caller, owner);
+                assert_eq!(client.caller_identity(), owner);
                 assert_eq!(client.hello().capabilities, [Capability::AgentTools]);
                 let catalogue = client.agent_catalogue().await.unwrap();
                 assert_eq!(catalogue.len(), 3);

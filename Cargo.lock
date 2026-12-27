@@ -5336,6 +5336,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "svode-protocol"
+version = "0.0.1"
+dependencies = [
+ "serde",
+ "uuid",
+]
+
+[[package]]
 name = "svode-runtime"
 version = "0.0.1"
 dependencies = [
@@ -5361,6 +5369,7 @@ dependencies = [
  "svode-connect",
  "svode-core",
  "svode-install",
+ "svode-protocol",
  "svode-testkit",
  "svode-tools",
  "sysinfo",

@@ -17,7 +17,7 @@ use svode_agents::activity::{SessionDelta, SessionSnapshot, TurnPhase};
 use svode_agents::identity::SessionKey;
 use svode_core::project::{registry, scaffold};
 use svode_core::runtime::device;
-use svode_core::runtime::identity::{DeviceIdentity, MachineIdentity, ParticipantProfile};
+use svode_core::runtime::identity::{DeviceIdentity, ParticipantProfile};
 use svode_install::{
     LEGACY_SERVER_BINARY, Layout, PAYLOAD, RUNTIME_BINARIES, SERVER_BINARY, StandaloneInstall,
     install_standalone,
@@ -478,7 +478,7 @@ async fn local_control_admits_distinct_existing_projects_after_host_only_handsha
         let control = LocalControl::new(installation.config(), "local-open-test");
         let client = control.join_only().await.unwrap().unwrap();
         assert_eq!(client.hello().instance_id, startup.hello().instance_id);
-        assert_eq!(client.hello().caller, host.identity().owner());
+        assert_eq!(client.caller_identity(), host.identity().owner());
         drop(startup);
         assert_eq!(status(&client).await.unwrap().guarantees.mode, RuntimeMode::OnDemand);
         let capabilities = &client.hello().capabilities;
@@ -1601,7 +1601,7 @@ async fn exercise_owner_devices() {
 async fn open_owner_bridge(
     installation: &Installation,
     device: &DeviceIdentity,
-    expected_machine: Option<&MachineIdentity>,
+    expected_machine: Option<&svode_runtime::channel::MachineIdentity>,
     generations: Generations,
 ) -> (Result<ChannelClient, ChannelError>, Child) {
     let mut process = spawn_bridge(installation, &["--join-only"]);
@@ -1668,7 +1668,7 @@ async fn exercise_process() {
     assert_eq!(first.hello().instance_id, second.hello().instance_id);
     assert_ne!(first.hello().instance_id, embedded.identity().instance_id);
     assert_eq!(first.hello().machine.id, embedded.identity().machine.id);
-    assert_eq!(first.hello().caller, embedded.identity().owner());
+    assert_eq!(first.caller_identity(), embedded.identity().owner());
     assert_eq!(
         first.hello().capabilities,
         [

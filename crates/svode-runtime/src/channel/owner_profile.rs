@@ -2,7 +2,8 @@ use std::sync::Arc;
 
 use serde::Deserialize;
 use serde_json::Value;
-use svode_core::runtime::identity::{CallerIdentity, IdentityError, ParticipantProfile};
+use svode_core::runtime::identity::{CallerIdentity, IdentityError};
+use svode_protocol::ParticipantProfile;
 
 use crate::identity::RuntimeHost;
 use crate::registry::{ChannelReply, Invocation, decode_parameters};
@@ -58,8 +59,13 @@ impl ChannelRegistry {
                                 let ConfirmProfile { profile } = decode_parameters(params)?;
                                 serde_json::to_string(
                                     &identity
-                                        .confirm_owner_profile(config, caller, profile)
-                                        .map_err(profile_error)?,
+                                        .confirm_owner_profile(
+                                            config,
+                                            caller,
+                                            super::identity::native_profile(profile),
+                                        )
+                                        .map_err(profile_error)
+                                        .map(super::identity::profile)?,
                                 )
                             }
                             READ_OWNER_PROFILE => {
@@ -67,7 +73,8 @@ impl ChannelRegistry {
                                 serde_json::to_string(
                                     &identity
                                         .read_owner_profile(config, caller)
-                                        .map_err(profile_error)?,
+                                        .map_err(profile_error)
+                                        .map(super::identity::snapshot)?,
                                 )
                             }
                             UPDATE_OWNER_PROFILE => {
@@ -81,9 +88,10 @@ impl ChannelRegistry {
                                             config,
                                             caller,
                                             expected_revision,
-                                            profile,
+                                            super::identity::native_profile(profile),
                                         )
-                                        .map_err(profile_error)?,
+                                        .map_err(profile_error)
+                                        .map(super::identity::mutation)?,
                                 )
                             }
                             _ => unreachable!("only selected operations are dispatched"),

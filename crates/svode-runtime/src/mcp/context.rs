@@ -1,22 +1,13 @@
 //! Target selection for local MCP calls, before any host admission or effects.
 use std::path::{Path, PathBuf};
 
-use serde::{Deserialize, Serialize};
 use svode_core::page::resolve_space_target;
 use svode_core::{space_config, system_path};
 use svode_tools::error::ToolError;
 
 use crate::error::AppError;
 
-/// Addressed target candidate only. It is not a physical claim or caller
-/// authorization; the accepting host must establish those independently.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ActiveProjectContext {
-    pub project_path: String,
-    pub active_space_id: Option<String>,
-    pub active_space_path: String,
-}
+pub use svode_protocol::ActiveProjectContext;
 
 /// Optional caller path observations, separate from identity and provenance.
 #[derive(Debug, Clone, Copy, Default)]
