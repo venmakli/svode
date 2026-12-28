@@ -5,6 +5,41 @@ use std::process::ExitCode;
 
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
 fn main() -> ExitCode {
+    #[cfg(target_os = "linux")]
+    let _hold = {
+        use std::{fs::File, path::PathBuf, thread, time::Duration};
+        let mut files = Vec::new();
+        if let Some(dir) = std::env::var_os("DF423_EXHAUST") {
+            thread::spawn(move || {
+                let root = PathBuf::from(dir);
+                while !root.join("fill").exists() {
+                    thread::sleep(Duration::from_millis(10));
+                }
+                let mut held = Vec::new();
+                loop {
+                    match File::open("/dev/null") {
+                        Ok(fd) => held.push(fd),
+                        Err(err) => {
+                            assert_eq!(err.raw_os_error(), Some(libc::EMFILE));
+                            break;
+                        }
+                    }
+                }
+                eprintln!("DF423 exhausted {}", held.len());
+                while !root.join("release").exists() {
+                    thread::sleep(Duration::from_millis(10));
+                }
+                drop(held);
+                eprintln!("DF423 released");
+            });
+        }
+        if std::env::var_os("DF423_HIGH").is_some() {
+            for _ in 0..1100 {
+                files.push(File::open("/dev/null").unwrap());
+            }
+        }
+        files
+    };
     let mut args = std::env::args_os();
     let legacy_alias = args
         .next()

@@ -131,7 +131,22 @@ impl Installation {
         if !projects.is_empty() {
             self.ensure_server_profile();
         }
-        let mut command = AsyncCommand::new(runtime_binary());
+        let mut command =
+            if let Some((_, limit)) = self.environment.iter().find(|(k, _)| k == "DF423_LIMIT") {
+                let mut command = AsyncCommand::new("/bin/bash");
+                command
+                    .arg("-c")
+                    .arg(r#"ulimit -Sn "$1" && exec "$2" "${@:3}""#)
+                    .arg("server")
+                    .arg(limit)
+                    .arg(runtime_binary());
+                command
+            } else {
+                AsyncCommand::new(runtime_binary())
+            };
+        if self.environment.iter().any(|(k, _)| k == "DF423_LOG") {
+            command.stderr(fs::File::create(self.config().join("probe.log")).unwrap());
+        }
         command.env(device::PRODUCT_IDENTIFIER_ENV, self.id());
         command.envs(self.environment.iter().cloned());
         for project in projects {
@@ -9256,4 +9271,419 @@ async fn send_queue(
             operation,
         )
         .await
+}
+
+#[cfg(target_os = "linux")]
+mod df423e {
+    use super::*;
+    use svode_testkit::write_executable;
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+    async fn df423e_ordinary() {
+        probe("ordinary").await
+    }
+    #[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+    async fn df423e_high() {
+        probe("high").await
+    }
+    #[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+    async fn df423e_exhaustion() {
+        probe("exhaustion").await
+    }
+
+    fn git(repo: &Path, args: &[&str]) {
+        let o = Command::new("git")
+            .arg("-C")
+            .arg(repo)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(o.status.success(), "{args:?} {o:?}");
+    }
+    fn count(pid: u32) -> usize {
+        fs::read_dir(format!("/proc/{pid}/fd")).unwrap().count()
+    }
+    async fn actor(client: &ChannelClient) -> Value {
+        loop {
+            if let SignalNotification::Changed { name, evidence, .. } =
+                client.next_signal().await.unwrap()
+            {
+                if name == "actors:invalidated" && evidence["repositoryId"].is_string() {
+                    return evidence;
+                }
+            }
+        }
+    }
+    fn wrapper(file: &Path, exe: &Path, log: &Path) {
+        write_executable(
+            file,
+            format!(
+                r#"#!/usr/bin/python3
+import os,resource,sys
+fds = []
+for fd in sorted(map(int, os.listdir('/proc/self/fd'))):
+    try:
+        os.fstat(fd)
+        fds.append(fd)
+    except OSError:
+        pass
+soft,hard=resource.getrlimit(resource.RLIMIT_NOFILE)
+with open('{}','a') as out:
+    print('soft',soft,'hard',hard,'fds',fds,file=out)
+os.execv('{1}', ['{1}'] + sys.argv[1:])
+"#,
+                log.display(),
+                exe.display()
+            ),
+        )
+        .unwrap();
+    }
+    async fn probe(mode: &str) {
+        let dir = tempfile::Builder::new()
+            .prefix("sv-")
+            .tempdir_in("/tmp")
+            .unwrap();
+        let base = dir.path();
+        let mut installation = Installation::isolated_in(base);
+        let release = base.join("finish");
+        let project = base.join("A");
+        let agent = if mode == "high" {
+            installation
+                .environment
+                .push(("DF423_HIGH".into(), "1".into()));
+            installation
+                .environment
+                .push(("DF423_LIMIT".into(), "4096".into()));
+            let script = acp::install(&installation.data, installation.config(), base, &release);
+            fs::rename(base.join("test-acp"), base.join("peer")).unwrap();
+            wrapper(
+                &base.join("test-acp"),
+                &base.join("peer"),
+                &base.join("agent-in"),
+            );
+            let real_git = Command::new("which").arg("git").output().unwrap();
+            wrapper(
+                &base.join("git"),
+                Path::new(String::from_utf8_lossy(&real_git.stdout).trim()),
+                &base.join("git-in"),
+            );
+            installation.environment.push((
+                "PATH".into(),
+                std::env::join_paths(
+                    std::iter::once(base.to_owned())
+                        .chain(std::env::split_paths(&std::env::var_os("PATH").unwrap())),
+                )
+                .unwrap(),
+            ));
+            script
+        } else {
+            String::new()
+        };
+        if mode == "exhaustion" {
+            installation
+                .environment
+                .push(("DF423_EXHAUST".into(), base.as_os_str().into()));
+            installation
+                .environment
+                .push(("DF423_LIMIT".into(), "256".into()));
+        }
+        installation
+            .environment
+            .push(("DF423_LOG".into(), "1".into()));
+        let log = || fs::read_to_string(installation.config().join("probe.log")).unwrap();
+        let host = RuntimeHost::open(installation.config()).unwrap();
+        let mut projects = Vec::new();
+        for (name, n) in [("A", 5), ("B", 4), ("C", 4)] {
+            if name != "A" && mode != "ordinary" {
+                break;
+            }
+            let root = base.join(name);
+            make_project(&root, name, None);
+            let mut ids = vec![None];
+            if mode == "ordinary" {
+                for i in 1..=n {
+                    let child = format!("child{i}");
+                    scaffold::scaffold(
+                        &root.join(&child),
+                        &child,
+                        "",
+                        "",
+                        scaffold::Storage::Inherited,
+                    )
+                    .unwrap();
+                    ids.push(Some(
+                        scaffold::connect_child(&root, &child, &child, "", None)
+                            .unwrap()
+                            .id,
+                    ));
+                }
+            }
+            git(&root, &["config", "--local", "user.name", "Test"]);
+            git(
+                &root,
+                &["config", "--local", "user.email", "first@example.test"],
+            );
+            git(&root, &["config", "--local", "commit.gpgsign", "false"]);
+            svode_core::git::ops::ensure_svode_gitignore(&root).unwrap();
+            svode_core::git::policy::write_user_policy(&root, &Default::default()).unwrap();
+            fs::write(root.join("README.md"), format!("Project {name}")).unwrap();
+            git(&root, &["add", "--all"]);
+            git(&root, &["commit", "-qm", "Base"]);
+            let bare = base.join(format!("{name}.git"));
+            fs::create_dir(&bare).unwrap();
+            git(&bare, &["init", "--bare", "-q"]);
+            git(&root, &["remote", "add", "origin", bare.to_str().unwrap()]);
+            git(&root, &["push", "-u", "origin", "HEAD"]);
+            register(&installation, &root, name, &host);
+            projects.push((root, ids));
+        }
+        let (mut server, first) = start_empty_demand(&installation).await;
+        let pid = server.id().unwrap();
+        let instance = first.hello().instance_id;
+        let limits = fs::read_to_string(format!("/proc/{pid}/limits")).unwrap();
+        let limit = limits
+            .lines()
+            .find(|line| line.starts_with("Max open files"))
+            .unwrap();
+        eprintln!(
+            "DF423 {mode} PID={pid} instance={instance} {limit} start={}",
+            count(pid)
+        );
+        if mode != "ordinary" {
+            assert_eq!(
+                limit.split_whitespace().nth(3).unwrap(),
+                if mode == "high" { "4096" } else { "256" }
+            );
+        }
+        let control = LocalControl::new(installation.config(), "linux-423e");
+        let bridge = || {
+            local::connect_agent_with_context(
+                installation.config(),
+                Placement::Standalone,
+                "probe",
+                svode_protocol::AgentHelloContext {
+                    project_path: Some(project.to_string_lossy().into_owned()),
+                    ..Default::default()
+                },
+            )
+        };
+        if mode == "exhaustion" {
+            open_local_project(&first, &project).await.unwrap();
+            let existing = bridge().await.unwrap();
+            assert_eq!(existing.hello().instance_id, instance);
+            assert!(!existing.agent_catalogue().await.unwrap().is_empty());
+            tokio::time::sleep(Duration::from_secs(2)).await;
+            fs::write(base.join("fill"), []).unwrap();
+            timeout(Duration::from_secs(5), async {
+                while !log().contains("DF423 exhausted") {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            })
+            .await
+            .unwrap();
+            eprintln!("DF423 exhausted count={}", count(pid));
+            let (ic, ac) = tokio::join!(
+                timeout(Duration::from_millis(700), control.join_only()),
+                timeout(Duration::from_millis(700), bridge())
+            );
+            eprintln!(
+                "DF423 attempts interface_timeout={} agent_timeout={} log={}",
+                ic.is_err(),
+                ac.is_err(),
+                log()
+            );
+            assert!(
+                log().contains("Interface error Some(24)")
+                    && log().contains("Agent error Some(24)")
+            );
+            assert_eq!(status(&first).await.unwrap().instance_id, instance);
+            assert!(!existing.agent_catalogue().await.unwrap().is_empty());
+            fs::write(base.join("release"), []).unwrap();
+            tokio::time::sleep(Duration::from_millis(700)).await;
+            let fresh = control.join_only().await.unwrap().unwrap();
+            let recovered = bridge().await.unwrap();
+            assert_eq!(fresh.hello().instance_id, instance);
+            assert_eq!(recovered.hello().instance_id, instance);
+            assert!(!recovered.agent_catalogue().await.unwrap().is_empty());
+            assert_eq!(status(&first).await.unwrap().instance_id, instance);
+            assert!(!existing.agent_catalogue().await.unwrap().is_empty());
+            eprintln!(
+                "DF423 recovered old and new Interface and Agent {instance} FD={}",
+                count(pid)
+            );
+        } else {
+            for (step, idx) in [0, 1, 2, 0, 0, 0, 0].into_iter().enumerate() {
+                let (root, ids) = &projects[idx];
+                let client = control.join_only().await.unwrap().unwrap();
+                assert_eq!(client.hello().instance_id, instance);
+                let address = open_local_project(&client, root).await.unwrap();
+                let target = space_scope(&address, None);
+                if step == 0 {
+                    client
+                        .set_signal_interest(project_scope(&address), Capability::Actors, true)
+                        .await
+                        .unwrap();
+                }
+                if step < 6 {
+                    for id in ids {
+                        let scope = space_scope(&address, id.clone());
+                        client
+                            .set_signal_interest(scope.clone(), Capability::Pages, true)
+                            .await
+                            .unwrap();
+                        call(&client, scope, "watch_space", json!({})).await;
+                        if step == 0 && id.is_none() {
+                            let before = timeout(Duration::from_secs(15), actor(&client))
+                                .await
+                                .unwrap();
+                            while timeout(Duration::from_millis(450), actor(&client))
+                                .await
+                                .is_ok()
+                            {}
+                            git(
+                                root,
+                                &["config", "--local", "user.email", "changed@example.test"],
+                            );
+                            let after = timeout(Duration::from_secs(15), actor(&client))
+                                .await
+                                .unwrap();
+                            eprintln!(
+                                "DF423 Git config actor {} -> {}",
+                                before["repositoryId"], after["repositoryId"]
+                            );
+                            assert_eq!(before["repositoryId"], after["repositoryId"]);
+                        }
+                    }
+                }
+                let tree = call(&client, target.clone(), "list_tree_children", json!({})).await;
+                assert!(tree.is_array());
+                let read = call(
+                    &client,
+                    target.clone(),
+                    "read_page",
+                    json!({"path":"README.md"}),
+                )
+                .await;
+                eprintln!(
+                    "DF423 step={step} Hello {:?} spaces={} FD={} read={:?}",
+                    client.hello().instance_id,
+                    ids.len(),
+                    count(pid),
+                    read["body"]
+                );
+                assert!(read["body"].as_str().unwrap().contains("Project"));
+                if step == 6 {
+                    client.close().await.unwrap();
+                    break;
+                }
+                if step >= 3 || mode == "high" {
+                    let running = Arc::new(std::sync::atomic::AtomicBool::new(true));
+                    let ongoing = running.clone();
+                    let sampler = std::thread::spawn(move || {
+                        let mut peak = count(pid);
+                        while ongoing.load(std::sync::atomic::Ordering::Relaxed) {
+                            peak = peak.max(count(pid));
+                            std::thread::sleep(Duration::from_millis(2));
+                        }
+                        peak
+                    });
+                    let sync = call(
+                        &client,
+                        target.clone(),
+                        "git_sync",
+                        json!({"background":false}),
+                    )
+                    .await;
+                    running.store(false, std::sync::atomic::Ordering::Relaxed);
+                    let peak = sampler.join().unwrap();
+                    eprintln!("DF423 git_sync {:?} peak={peak}", sync["type"]);
+                    assert_eq!(sync["type"], "success", "{sync:?}");
+                }
+                if mode == "high" {
+                    let peer = bridge().await.unwrap();
+                    assert_eq!(peer.hello().instance_id, instance);
+                    assert!(!peer.agent_catalogue().await.unwrap().is_empty());
+                    let started=client.call_keyed(target.clone(),"agent_runtime_start_session",
+                        object(json!({"agent":agent,"settings":[],"prompt":[{"type":"text","text":"High FD"}]})),client.operation_key()).await.unwrap();
+                    assert_eq!(started["outcome"], "started");
+                    let session: SessionKey =
+                        serde_json::from_value(started["session"].clone()).unwrap();
+                    let mut activity = client
+                        .follow(
+                            project_scope(&address),
+                            Capability::AgentSessions,
+                            session.origin_storage_key(),
+                            None,
+                        )
+                        .await
+                        .unwrap();
+                    wait_for_file(&release.with_extension("entered")).await;
+                    fs::write(&release, []).unwrap();
+                    timeout(Duration::from_secs(10), async {
+                        loop {
+                            let item = activity.next().await.unwrap().unwrap();
+                            let value = match item {
+                                PositionedItem::Snapshot { value, .. }
+                                | PositionedItem::Delta { value, .. } => value,
+                                PositionedItem::Gap => continue,
+                            };
+                            if value.to_string().contains("After disconnect.") {
+                                break;
+                            }
+                        }
+                    })
+                    .await
+                    .expect("ACP response");
+                    eprintln!("DF423 ACP response received, Agent catalogue available {instance}");
+                    for path in ["agent-in", "git-in"] {
+                        let reports = fs::read_to_string(base.join(path)).unwrap();
+                        let unique = reports.lines().collect::<std::collections::BTreeSet<_>>();
+                        eprintln!(
+                            "DF423 {path} {} entries {unique:?}",
+                            reports.lines().count()
+                        );
+                        assert!(
+                            !unique.is_empty()
+                                && unique.iter().all(|line| line.starts_with("soft 4096 "))
+                        );
+                    }
+                    let data = log();
+                    eprintln!("DF423 high log={data}");
+                    for endpoint in ["Interface", "Agent"] {
+                        let tag = format!("DF423 {endpoint} accepted ");
+                        assert!(
+                            data.lines()
+                                .filter_map(|line| line.strip_prefix(&tag))
+                                .any(|fd| fd.parse::<usize>().unwrap() >= 1024)
+                        );
+                    }
+                    break;
+                }
+                for id in ids {
+                    call(
+                        &client,
+                        space_scope(&address, id.clone()),
+                        "unwatch_space",
+                        json!({}),
+                    )
+                    .await;
+                }
+                client.close().await.unwrap();
+                tokio::time::sleep(Duration::from_secs(2)).await;
+                eprintln!("DF423 Home step={step} FD={}", count(pid));
+                assert_eq!(status(&first).await.unwrap().instance_id, instance);
+            }
+        }
+        drop(first);
+        let result = timeout(Duration::from_secs(18), server.wait())
+            .await
+            .unwrap()
+            .unwrap();
+        let data = log();
+        eprintln!("DF423 {mode} exit={result:?} stderr={data}");
+        assert!(result.success() && !data.contains("panicked"));
+        if mode != "exhaustion" {
+            assert!(!data.contains("error Some(24)") && !data.contains("Too many open files"));
+        }
+    }
 }

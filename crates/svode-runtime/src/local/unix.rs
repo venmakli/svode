@@ -323,7 +323,17 @@ impl LocalListener {
     /// A connection can reach the shared protocol only after the OS peer's
     /// account has been verified. The client hello confers no privileges.
     pub async fn accept(&self) -> Result<(LocalChannel, Connection), LocalError> {
-        let stream = accept_owner(&self.listener, self.owner.uid()).await?;
+        let stream = accept_owner(&self.listener, self.owner.uid())
+            .await
+            .inspect_err(|err| {
+                if let LocalError::Io(e) = err {
+                    eprintln!("DF423 Interface error {:?}", e.raw_os_error());
+                }
+            })?;
+        eprintln!(
+            "DF423 Interface accepted {}",
+            std::os::fd::AsRawFd::as_raw_fd(&stream)
+        );
         let acceptance = Arc::new(());
         let connection = Connection::accepted_local_interface(&self.host, &acceptance);
         let channel = LeasedStream {
@@ -460,7 +470,17 @@ impl AgentListener {
     }
 
     pub(super) async fn accept(&mut self) -> Result<AgentStream, LocalError> {
-        let stream = accept_owner(&self.listener, self.uid).await?;
+        let stream = accept_owner(&self.listener, self.uid)
+            .await
+            .inspect_err(|err| {
+                if let LocalError::Io(e) = err {
+                    eprintln!("DF423 Agent error {:?}", e.raw_os_error());
+                }
+            })?;
+        eprintln!(
+            "DF423 Agent accepted {}",
+            std::os::fd::AsRawFd::as_raw_fd(&stream)
+        );
         Ok(LeasedStream {
             stream,
             _lease: self.lease.clone(),
