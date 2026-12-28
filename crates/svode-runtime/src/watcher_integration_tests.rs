@@ -456,6 +456,63 @@ async fn failed_activation_restores_passive_interest_and_failed_first_watch_leav
     assert!(failed_rx.try_recv().is_err());
 }
 
+fn fail_observation_runtime() {
+    crate::actor_observation::RUNTIME_ERROR.set(Some(std::io::Error::other(
+        "injected descriptor exhaustion",
+    )));
+}
+
+#[tokio::test]
+async fn runtime_failure_restores_passive_interest_and_retry_observes_git() {
+    let (_first, first) = init_project();
+    let (_second, second) = init_project();
+    let a = user_facing_path(&first);
+    let b = user_facing_path(&second);
+    let host = TestHost::default();
+    let (client, mut events) = host.connect("client");
+    host.watch(client.clone(), &b, true).await.unwrap();
+    host.watch(client.clone(), &a, false).await.unwrap();
+    *host.0.install.lock().unwrap() = Some(Box::new(|| {
+        fail_observation_runtime();
+        Ok(())
+    }));
+    let error = host.watch(client.clone(), &a, true).await.unwrap_err();
+    assert!(
+        matches!(error, AppError::Watcher(reason) if reason.contains("injected descriptor exhaustion"))
+    );
+    assert_eq!(host.watch_count(&a), 0);
+    host.publish_signal(&Signal::relocation(a.clone(), None));
+    assert_eq!(events.try_recv().unwrap()["payload"]["phase"], "started");
+    assert_eq!(host.watch_count(&b), 1);
+    wait_for_observer(&second, &mut events).await;
+
+    client
+        .set_signal_interest(SignalScope::Project { project: a.clone() }, true)
+        .unwrap();
+    host.watch(client.clone(), &a, true).await.unwrap();
+    assert_eq!(host.watch_count(&a), 1);
+    // Initial resolution signals readiness after the Git sources are watched.
+    let ready = wait_for(&mut events, "actors:invalidated", |signal| {
+        signal["repositoryId"].is_string()
+    })
+    .await;
+    let result = std::process::Command::new("git")
+        .args(["config", "--local", "user.email", "retry@example.test"])
+        .current_dir(&first)
+        .output()
+        .unwrap();
+    assert!(result.status.success(), "{result:?}");
+    wait_for(&mut events, "actors:invalidated", |signal| {
+        signal["repositoryId"] == ready["repositoryId"]
+    })
+    .await;
+    client.unwatch(&a);
+    assert_eq!(host.watch_count(&a), 0);
+    assert_eq!(host.watch_count(&b), 1);
+    host.disconnect("client");
+    wait_for_holds(&host, &b, 0).await;
+}
+
 #[tokio::test]
 async fn queued_changes_from_a_closed_project_cannot_reopen_its_stores() {
     let (_first, first) = init_project();
@@ -624,16 +681,16 @@ async fn blocked_project_does_not_hold_other_watches_or_survive_cancellation() {
 async fn superseded_install_cannot_overwrite_a_passive_interest() {
     let (_temporary, root) = init_project();
     let space = user_facing_path(&root);
-    for fail in [false, true] {
+    for (fail, replace) in [(false, false), (true, false), (false, true), (true, true)] {
         let host = TestHost::default();
-        let (client, mut events) = host.connect("client");
+        let (client, events) = host.connect("client");
         let (arrived, started) = tokio::sync::oneshot::channel();
         let (resume, paused) = std::sync::mpsc::channel();
         *host.0.install.lock().unwrap() = Some(Box::new(move || {
             arrived.send(()).unwrap();
             paused.recv_timeout(Duration::from_secs(10)).unwrap();
             if fail {
-                return Err(GitError::GitNotFound.into());
+                fail_observation_runtime();
             }
             Ok(())
         }));
@@ -645,6 +702,13 @@ async fn superseded_install_cannot_overwrite_a_passive_interest() {
             .await
             .unwrap()
             .unwrap();
+        let (client, mut events) = if replace {
+            let replacement = host.connect("client");
+            assert!(!client.is_connected());
+            replacement
+        } else {
+            (client, events)
+        };
         client.set_passive_file_interest(&space, true);
         resume.send(()).unwrap();
         install.await.unwrap().unwrap();

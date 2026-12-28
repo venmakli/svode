@@ -214,28 +214,33 @@ impl FileWatcher {
             },
         )?;
 
-        // Edits left from an earlier run become versions after the pause.
-        if let Some(git) = host.git() {
-            git.files_touched(&space_path);
-        }
-
         let stopped = Arc::new(AtomicBool::new(false));
         let worker_stopped = stopped.clone();
         let sp = space.clone();
         let root_schema_present = has_direct_schema(&space_path);
         // Retain the admitted directory spelling across its own deletion.
         let canonical_space_root = space_path.canonicalize().map_err(AppError::from)?;
-        std::thread::spawn(move || {
+        let worker_host = host.clone();
+        let process = move || {
             debounce_loop(
                 event_rx,
                 &worker_stopped,
                 &sp,
                 &canonical_space_root,
-                &host,
+                &worker_host,
                 &executor,
                 root_schema_present,
             );
-        });
+        };
+        std::thread::Builder::new()
+            .spawn(process)
+            .map_err(|error| AppError::Watcher(format!("file observation thread: {error}")))?;
+
+        // Edits left from an earlier run become versions after the pause.
+        if let Some(git) = host.git() {
+            git.files_touched(&space_path);
+        }
+
         handles.insert(
             space.clone(),
             WatcherHandle {

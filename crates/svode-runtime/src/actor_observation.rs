@@ -53,6 +53,21 @@ impl Drop for ActorObservation {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    pub(super) static RUNTIME_ERROR: std::cell::Cell<Option<std::io::Error>> = const { std::cell::Cell::new(None) };
+}
+
+fn observation_runtime() -> std::io::Result<tokio::runtime::Runtime> {
+    #[cfg(test)]
+    if let Some(error) = RUNTIME_ERROR.take() {
+        return Err(error);
+    }
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+}
+
 impl ActorObservation {
     pub fn start(
         cli: GitCli,
@@ -72,7 +87,11 @@ impl ActorObservation {
             .map_err(|error| AppError::Watcher(error.to_string()))?;
         let stopped = Arc::new(AtomicBool::new(false));
         let stop = stopped.clone();
-        std::thread::spawn(move || {
+        // Setup must succeed before publishing the lease. Git resolution stays
+        // on the worker so it never holds up the shared watch registry.
+        let runtime = observation_runtime()
+            .map_err(|error| AppError::Watcher(format!("actor observation runtime: {error}")))?;
+        let observe = move || {
             let live = || !stop.load(Ordering::Acquire);
             let invalidate = |repository: &Path| {
                 if live() {
@@ -84,10 +103,6 @@ impl ActorObservation {
                     changed(repository);
                 }
             };
-            let runtime = tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()
-                .expect("actor observation runtime");
             let mut sources: Option<ActorSources> = None;
             let mut watched = BTreeMap::from([(space.clone(), false)]);
             let mut reconcile =
@@ -285,7 +300,10 @@ impl ActorObservation {
                     healthy &= compare(&sources, resolved, &mut last);
                 }
             }
-        });
+        };
+        std::thread::Builder::new()
+            .spawn(observe)
+            .map_err(|error| AppError::Watcher(format!("actor observation thread: {error}")))?;
         Ok(Self { sender, stopped })
     }
 }
