@@ -1,0 +1,46 @@
+name: DF423 native evidence
+on:
+  push:
+    branches: [qa/df423-ef-02c37575]
+permissions:
+  contents: read
+env:
+  CARGO_PROFILE_TEST_DEBUG: '0'
+  CARGO_INCREMENTAL: '0'
+  CARGO_TERM_COLOR: never
+jobs:
+  evidence:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-22.04, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@1.97.0
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: df423
+          cache-on-failure: true
+      - if: runner.os == 'Linux'
+        run: |
+          uname -sr
+          cat /etc/os-release
+          ulimit -Sn
+          ulimit -Hn
+          pkg-config --exists dbus-1 || (sudo apt-get update && sudo apt-get install -y libdbus-1-dev)
+      - if: runner.os == 'Windows'
+        run: |
+          [System.Environment]::OSVersion.Version
+          git config --global core.longpaths true
+      - name: Watch failure and retry
+        run: cargo test --locked -p svode-runtime --lib runtime_failure_restores_passive_interest_and_retry_observes_git -- --nocapture
+      - name: Linux owner
+        if: "!cancelled() && runner.os == 'Linux'"
+        run: cargo test --locked -p svode-server --test local_process df423e_ -- --nocapture --test-threads=1
+      - name: Windows owner
+        if: "!cancelled() && runner.os == 'Windows'"
+        run: cargo test --locked -p svode-server --test windows_local_process df423f_windows -- --nocapture
