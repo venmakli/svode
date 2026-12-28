@@ -1931,7 +1931,6 @@ async fn df423f_windows() {
     let control = LocalControl::new(installation.config(), "windows-df423f");
     let mut server = installation
         .command()
-        .env("SVODE_DF423_TRACE", "1")
         .spawn()
         .unwrap();
     let first = ready(&control).await;
@@ -2088,7 +2087,7 @@ async fn df423f_windows() {
     assert!(server.wait().await.unwrap().success());
     println!("DF423F clean Stop, exit 0");
     assert!(
-        actor_event || git_event,
-        "No Git change delivered on the Interface"
+        actor_event && git_event,
+        "Expected both user.email and HEAD changes on the Interface"
     );
 }

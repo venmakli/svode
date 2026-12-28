@@ -78,27 +78,6 @@ impl SignalSubscriptions {
             .filter(|subscriber| subscriber.interested(signal.target()))
             .cloned()
             .collect();
-        #[cfg(windows)]
-        if std::env::var_os("SVODE_DF423_TRACE").is_some() {
-            let item = match signal {
-                Signal::Actors(crate::signals::ActorSignal::CatalogInvalidated {
-                    project_path,
-                    ..
-                }) => Some(("actors:invalidated", project_path)),
-                Signal::Git(crate::git::GitSignal::Committed { space_path, .. }) => {
-                    Some(("git:committed", space_path))
-                }
-                _ => None,
-            };
-            if let Some((name, path)) = item
-                && Path::new(path).ends_with("A")
-            {
-                eprintln!(
-                    "DF423F publish {name} target={path:?} subscribers={}",
-                    subscribers.len()
-                );
-            }
-        }
         for subscriber in subscribers {
             (subscriber.send)(signal);
         }
@@ -295,18 +274,6 @@ impl SignalSubscriber {
             .expect("runtime signal interest mutex poisoned");
         let scopes = state.as_mut().ok_or_else(channel_closed)?;
         if enabled {
-            #[cfg(windows)]
-            if std::env::var_os("SVODE_DF423_TRACE").is_some() {
-                match &scope {
-                    SignalScope::Project { project } if Path::new(project).ends_with("A") => {
-                        eprintln!("DF423F interest Project={project:?}")
-                    }
-                    SignalScope::Space { space, .. } if Path::new(space).ends_with("A") => {
-                        eprintln!("DF423F interest Space={space:?}")
-                    }
-                    _ => {}
-                }
-            }
             scopes.insert(scope);
         } else {
             scopes.remove(&scope);
