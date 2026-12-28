@@ -255,6 +255,11 @@ async fn serve_channel_inner<R: Borrow<ChannelRegistry>, F: std::future::Future<
         capabilities.push(Capability::RoutineRestartConfirmation);
     }
     if hello.client_class == svode_protocol::ClientClass::Desktop
+        && capabilities.contains(&Capability::Git)
+    {
+        capabilities.push(Capability::GitAutoVersion);
+    }
+    if hello.client_class == svode_protocol::ClientClass::Desktop
         && capabilities.contains(&Capability::AgentSessions)
     {
         capabilities.push(Capability::AgentDelegation);

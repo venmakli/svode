@@ -190,6 +190,10 @@ async fn prepared_local_git_identity_versions_and_transfer_share_one_owner() {
         assert_eq!(tokio::time::timeout(Duration::from_secs(5),events.recv()).await.unwrap(),Some(json!({"name":"git-identity:global-changed","payload":null})));
         assert!(tokio::time::timeout(Duration::from_millis(250),events.recv()).await.is_err());
         assert!(routes.route_call("second","git_status",&json!({"spacePath":alias})).is_err());
+        assert!(routes.route_call("second","git_auto_version",&json!({"spacePath":alias})).is_err());
+        for (space, repo) in [(alias.clone(), alias.clone()), (alias.join("notes"), alias.clone()), (alias.join("independent"), alias.join("independent"))] {
+            assert_eq!(call(&first,"git_auto_version",json!({"spacePath":space})).await["repository"],json!(repo));
+        }
         assert_eq!(call(&first,"git_status",json!({"spacePath":alias.join("notes")})).await["repository"],json!(alias));
         let preview=call(&first,"get_project_fanout_preview",json!({"rootPath":alias})).await;
         assert_eq!(preview.as_array().unwrap().len(),1,"{preview:?}");

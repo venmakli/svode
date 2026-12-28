@@ -64,9 +64,14 @@ export type GitSyncStop =
    */
   | {
       kind: "commit";
+      unknown?: boolean;
       cause: GitSaveFailureDto | null;
       branchMessage: string | null;
     };
+
+export type AutoVersionWarning = Extract<GitSyncStop, { kind: "commit" }> & {
+  project: string;
+};
 
 /**
  * Stops that do not keep sync from running: publication and automatic

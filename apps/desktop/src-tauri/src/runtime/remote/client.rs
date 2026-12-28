@@ -506,6 +506,16 @@ impl RemoteProject {
                 .begin_call(client.hello(), &target, declaration)?
         };
         let project = Project(self.as_ref());
+        if operation == operations::git_auto_version.name
+            && !client
+                .hello()
+                .capabilities
+                .contains(&Capability::GitAutoVersion)
+        {
+            // Git access was checked by begin_call. Only legacy servers lack
+            // the extra read. Keep their live signals without sending the RPC.
+            return Ok(Value::Null);
+        }
         if let Some(value) = project.personal_view(declaration)? {
             return Ok(value);
         }

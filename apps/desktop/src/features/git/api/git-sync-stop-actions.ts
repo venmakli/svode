@@ -26,8 +26,7 @@ import { refreshGitRemoteStatus, refreshGitStatus } from "./git-status-actions";
 export function recordSyncStop(path: string, result: SyncResult) {
   const git = useGitStore.getState();
   const stop = syncStopFromResult(result);
-  const keepCommitStop = stop === null && currentStop(path)?.kind === "commit";
-  if (stop !== undefined && !keepCommitStop) git.setSyncStop(path, stop);
+  if (stop !== undefined) git.setSyncStop(path, stop);
   const merged = syncMergedFromResult(result);
   if (merged !== undefined) git.setSyncMerged(path, merged);
   if (result.type === "Success") git.setSyncUnsent(path, result.unsent ?? null);
@@ -64,7 +63,6 @@ async function readGitSyncStop(path: string): Promise<void> {
       preflight ??
         (current &&
         (current.kind === "publication" ||
-          current.kind === "commit" ||
           syncStopIsBackgroundPreflight(current))
           ? current
           : null),

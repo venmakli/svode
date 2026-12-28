@@ -19,7 +19,7 @@ use crate::signals::ProjectSignal;
 #[derive(Clone, Default)]
 pub(super) struct Placement {
     projects: Arc<ProjectRuntime>,
-    signals: Arc<Mutex<Vec<GitSignal>>>,
+    pub(super) signals: Arc<Mutex<Vec<GitSignal>>>,
 }
 
 impl GitEffects for Placement {
@@ -219,6 +219,30 @@ async fn terminal_observers_share_one_turn_and_a_repeated_end_is_harmless() {
         "Page.md"
     );
     service.close_on_quit().await;
+}
+
+#[tokio::test]
+async fn auto_version_stays_until_the_last_live_turn_releases_the_repository() {
+    use crate::git::AutoVersionOutcome;
+
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap().join("project");
+    project(&root);
+    let (service, _) = service(temp.path());
+    let (turn, _) = service.routine_began(&root).await.unwrap();
+    service.settle_version(root.clone(), Err(GitError::VersionAuthorConflict));
+    service.retire_project_paths([root.clone()].into(), HashSet::new());
+    assert!(matches!(
+        service.auto_version(&root).unwrap().outcome,
+        AutoVersionOutcome::Stopped { .. }
+    ));
+
+    service.end_turn_later_holding(turn, Some(Arc::new(())));
+    service.await_turn_jobs().await;
+    assert!(matches!(
+        service.auto_version(&root).unwrap().outcome,
+        AutoVersionOutcome::Unknown
+    ));
 }
 
 #[tokio::test]

@@ -6486,6 +6486,216 @@ async fn standalone_skill_source_requires_issued_scope_and_live_registration() {
     }).await.expect("bounded Skill source integration");
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn auto_version_read_recovers_missed_refusal_and_clear_without_starting_git() {
+    async fn signal(client: &ChannelClient) -> Value {
+        loop {
+            if let SignalNotification::Changed { name, evidence, .. } =
+                client.next_signal().await.unwrap()
+                && name == "git:auto-version"
+                && evidence["repository"] == "./"
+            {
+                return evidence["error"].clone();
+            }
+        }
+    }
+
+    timeout(Duration::from_secs(60), async {
+        let mut installation = Installation::isolated();
+        let fixture = tempfile::tempdir().unwrap();
+        let root = fixture.path().join("repo");
+        let inline = make_project(&root, "Journal", Some("notes")).unwrap();
+        let git = |args: &[&str]| {
+            let output = Command::new("git")
+                .arg("-C")
+                .arg(&root)
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "git {args:?}: {output:?}");
+            String::from_utf8(output.stdout).unwrap().trim().to_owned()
+        };
+        git(&["config", "user.name", "QA"]);
+        git(&["config", "user.email", "qa@example.invalid"]);
+        git(&["config", "commit.gpgsign", "false"]);
+        fs::write(root.join("Diary.md"), "Initial").unwrap();
+        svode_core::git::ops::ensure_svode_gitignore(&root).unwrap();
+        git(&["add", "."]);
+        git(&["commit", "-qm", "Initial"]);
+        let head = || git(&["rev-parse", "HEAD"]);
+        let tree = || {
+            (
+                head(),
+                git(&["ls-files", "--stage"]),
+                git(&["status", "--porcelain"]),
+            )
+        };
+        let real = svode_core::page::dates::detect_git_binary().unwrap();
+        let launches = fixture.path().join("launches");
+        svode_testkit::write_executable(
+            &fixture.path().join("git"),
+            format!(
+                "#!/bin/sh\necho git >> '{}'\nexec '{}' \"$@\"\n",
+                launches.display(),
+                real.display()
+            ),
+        )
+        .unwrap();
+        let inherited = std::env::var_os("PATH").unwrap_or_default();
+        let path = std::env::join_paths(
+            std::iter::once(fixture.path().to_owned()).chain(std::env::split_paths(&inherited)),
+        )
+        .unwrap();
+        installation.environment.push(("PATH".into(), path));
+        let count = || fs::read_to_string(&launches).unwrap().lines().count();
+        let host = RuntimeHost::open(installation.config()).unwrap();
+        let address = register(&installation, &root, "journal", &host);
+        let project = project_scope(&address);
+        let space = space_scope(&address, None);
+        let notes = space_scope(&address, Some(inline));
+        let mut server = installation
+            .command(&[&root])
+            .stdout(Stdio::null())
+            .spawn()
+            .unwrap();
+        let writer = connect(&installation, &mut server).await;
+        call(&writer, project.clone(), "list_spaces", json!({})).await;
+        svode_core::git::policy::write_user_policy(
+            &root,
+            &svode_core::git::policy::GitUserPolicy {
+                auto_commit_content: true,
+                auto_sync: false,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        // The first successful version has no observers yet.
+        call(
+            &writer,
+            space.clone(),
+            "git_close_version_groups",
+            json!({"left":null}),
+        )
+        .await;
+        writer
+            .set_signal_interest(project.clone(), Capability::Git, true)
+            .await
+            .unwrap();
+        let mut window = connect(&installation, &mut server).await;
+        window
+            .set_signal_interest(project.clone(), Capability::Git, true)
+            .await
+            .unwrap();
+        assert_eq!(
+            call(&window, notes.clone(), "git_auto_version", json!({})).await,
+            json!({"repository":"./", "state":"cleared"})
+        );
+        let initial = head();
+        let before_edit = git(&["status", "--porcelain"]);
+        window.disconnect();
+        let hook = root.join(".git/hooks/pre-commit");
+        svode_testkit::write_executable(&hook, "#!/bin/sh\necho private-hook-output >&2\nexit 1\n")
+            .unwrap();
+        let page = call(
+            &writer,
+            space.clone(),
+            "read_page",
+            json!({"path":"Diary.md"}),
+        )
+        .await;
+        call(
+            &writer,
+            space.clone(),
+            "write_page_body",
+            json!({"path":"Diary.md","content":"Edit","sourceVersion":page["source_version"]}),
+        )
+        .await;
+        let device = DeviceIdentity {
+            id: RuntimeHost::open(tempfile::tempdir().unwrap().path())
+                .unwrap()
+                .identity()
+                .owner()
+                .device_id,
+            name: "Reader".into(),
+        };
+        for stopped in [true, false] {
+            if !stopped {
+                fs::remove_file(&hook).unwrap();
+            }
+            call(
+                &writer,
+                space.clone(),
+                "git_close_version_groups",
+                json!({"left":null}),
+            )
+            .await;
+            let error = signal(&writer).await;
+            let expected = if stopped {
+                assert_eq!(error["cause"], "hook");
+                assert_eq!(error["pathSample"], "Diary.md");
+                assert!(!error.to_string().contains("private-hook-output"));
+                assert_eq!(head(), initial);
+                json!({"repository":"./","state":"stopped","error":error})
+            } else {
+                assert!(error.is_null());
+                assert_ne!(head(), initial);
+                assert!(git(&["show", "HEAD:Diary.md"]).contains("Edit"));
+                assert_eq!(git(&["status", "--porcelain"]), before_edit);
+                assert!(git(&["status", "--porcelain", "--", "Diary.md"]).is_empty());
+                json!({"repository":"./","state":"cleared"})
+            };
+            window = connect(&installation, &mut server).await;
+            let (bridge, _process) = open_owner_bridge(
+                &installation,
+                &device,
+                Some(&writer.hello().machine),
+                SUPPORTED_GENERATIONS,
+            )
+            .await;
+            let bridge = bridge.unwrap();
+            for reader in [&window, &bridge] {
+                assert!(
+                    reader
+                        .hello()
+                        .capabilities
+                        .contains(&Capability::GitAutoVersion)
+                );
+                reader
+                    .set_signal_interest(project.clone(), Capability::Git, true)
+                    .await
+                    .unwrap();
+                let before = tree();
+                let runs = count();
+                assert!(runs > 0);
+                for target in [space.clone(), notes.clone()] {
+                    assert_eq!(
+                        call(reader, target, "git_auto_version", json!({})).await,
+                        expected
+                    );
+                }
+                assert_eq!(count(), runs);
+                assert_eq!(tree(), before);
+                assert!(matches!(
+                    reader
+                        .call(
+                            space.clone(),
+                            "git_auto_version",
+                            object(json!({"spacePath":root}))
+                        )
+                        .await,
+                    Err(ChannelError::Operation(RuntimeError::AddressDenied))
+                ));
+            }
+            window.disconnect();
+            bridge.disconnect();
+        }
+        assert!(git(&["remote"]).is_empty());
+        server.kill().await.unwrap();
+    })
+    .await
+    .expect("auto version reconnect");
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn git_channel_keeps_merge_author_and_scoped_root_child_state() {
     use svode_core::git::policy::{GitUserPolicy, write_user_policy};
@@ -6569,6 +6779,7 @@ async fn git_channel_keeps_merge_author_and_scoped_root_child_state() {
         }
         assert_eq!(call(&first, root_scope.clone(), "git_status", json!({})).await["repository"], "./");
         assert_eq!(call(&first, child_scope.clone(), "git_status", json!({})).await["repository"], "./child");
+        assert_eq!(call(&first, child_scope.clone(), "git_auto_version", json!({})).await["repository"], "./child");
         assert!(matches!(first.call(root_scope.clone(), "git_status", object(json!({"spacePath": child}))).await,
             Err(ChannelError::Operation(RuntimeError::AddressDenied))));
         let transfer = first.follow(project_scope.clone(), Capability::Git, "git-transfers".into(), None).await.unwrap();

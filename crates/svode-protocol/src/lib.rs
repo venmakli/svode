@@ -64,6 +64,8 @@ pub enum Capability {
     OwnerIdentity,
     Lifecycle,
     Git,
+    /// Optional snapshot read on an admitted Git connection.
+    GitAutoVersion,
     RepositoryAccess,
     Storage,
     Variables,

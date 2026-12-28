@@ -343,6 +343,13 @@ impl<T: GitOperationHost + Sync> GitOperations for T {
         Ok(state.status(&path, remote_counts.unwrap_or(false)).await?)
     }
 
+    async fn git_auto_version(
+        &self,
+        space_path: String,
+    ) -> Result<super::AutoVersionSnapshot, AppError> {
+        self.git_service().auto_version(Path::new(&space_path))
+    }
+
     /// The unfinished Git operation that stops sync, shown by the Git sync Dialog.
     async fn git_sync_preflight(
         &self,

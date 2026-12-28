@@ -1,5 +1,9 @@
 import { useParentPublication } from "./use-parent-publication";
-import { isFullSyncSuccess } from "../model/publication";
+import { useAutoVersionWarning } from "./use-auto-version-warning";
+import {
+  isFullSyncSuccess,
+  isParentPointerPending,
+} from "../model/publication";
 import { refreshGitPublication } from "../api/git-publication-actions";
 import { refreshGitSyncStop } from "../api/git-sync-stop-actions";
 import { gitSyncErrorMessage } from "../api/git-sync-error";
@@ -147,12 +151,21 @@ export function useGitSyncWidget(spacePath: string): GitSyncWidget {
   const remoteError = useGitStore((state) =>
     repository ? (state.remoteError[repository] ?? null) : null,
   );
-  const stop = useGitStore((state) =>
+  const syncStop = useGitStore((state) =>
     repository ? (state.syncStop[repository] ?? null) : null,
   );
   const publicationBlock = useGitStore((state) =>
     repository ? (state.publicationBlock[repository] ?? null) : null,
   );
+  const { warning, retry } = useAutoVersionWarning(activeRootPath, repository);
+  const stop =
+    syncStop ??
+    (publicationBlock ||
+    isParentPointerPending(parent.publication) ||
+    syncError ||
+    remoteError
+      ? null
+      : warning);
   const syncMerged = useGitStore((state) =>
     repository
       ? (state.syncMerged[repository] ?? NOTHING_MERGED)
@@ -305,11 +318,12 @@ export function useGitSyncWidget(spacePath: string): GitSyncWidget {
     if (!spacePath) return;
 
     setOpen(true);
+    retry();
     refreshStop();
     void refreshGitPublication(spacePath).catch(() => {});
     // The sync toggle may have changed in the settings meanwhile.
     await loadConfig();
-  }, [loadConfig, refreshStop, spacePath]);
+  }, [loadConfig, refreshStop, retry, spacePath]);
 
   const requestAuth = useCallback((challenge: GitAuthChallenge) => {
     setAuthChallenge(challenge);

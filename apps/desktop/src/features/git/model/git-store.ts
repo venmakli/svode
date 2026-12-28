@@ -9,7 +9,7 @@ import type {
   GitLfsUnsent,
   GitSyncMerged,
 } from "./types";
-import type { GitSyncStop } from "./sync-stop";
+import type { AutoVersionWarning, GitSyncStop } from "./sync-stop";
 import type { GitPublicationBlock } from "./publication-block";
 import {
   containerPathForNodePath,
@@ -56,6 +56,8 @@ interface GitState {
   setLastSynced: (path: string, at: number | null) => void;
   syncError: Record<string, string>;
   syncStop: Record<string, GitSyncStop>;
+  autoVersion: Record<string, AutoVersionWarning>;
+  setAutoVersion: (repository: string, warning: AutoVersionWarning | null) => void;
   syncMerged: Record<string, GitSyncMerged>;
   syncUnsent: Record<string, GitLfsUnsent>;
   publicationBlock: Record<string, GitPublicationBlock>;
@@ -167,6 +169,13 @@ export const useGitStore = create<GitState>((set, get) => {
       }),
     syncError: {},
     syncStop: {},
+    autoVersion: {},
+    setAutoVersion: (repository, warning) =>
+      set((s) => ({
+        autoVersion: warning
+          ? { ...s.autoVersion, [repository]: warning }
+          : withoutPath(s.autoVersion, repository),
+      })),
     syncMerged: {},
     syncUnsent: {},
     publicationBlock: {},
@@ -266,6 +275,12 @@ export const useGitStore = create<GitState>((set, get) => {
         ),
         syncError: repositoryState(s.syncError, spacePath, status.repository),
         syncStop: repositoryState(s.syncStop, spacePath, status.repository),
+        // Version outcomes already name a physical repository. A Space
+        // becoming inline cannot transfer its former refusal to its parent.
+        autoVersion:
+          status.repository && status.repository !== spacePath
+            ? withoutPath(s.autoVersion, spacePath)
+            : s.autoVersion,
         syncMerged: repositoryState(s.syncMerged, spacePath, status.repository),
         syncUnsent: repositoryState(s.syncUnsent, spacePath, status.repository),
         publicationBlock: repositoryState(
@@ -352,6 +367,7 @@ export const useGitStore = create<GitState>((set, get) => {
           backendSyncing,
           syncError,
           syncStop,
+          autoVersion: withoutPath(s.autoVersion, spacePath),
           syncMerged,
           syncUnsent,
           publicationBlock,

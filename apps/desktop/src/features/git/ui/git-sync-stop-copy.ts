@@ -11,7 +11,10 @@ import type {
 
 export function gitSyncStopTitle(stop: GitSyncStop): string {
   if (stop.kind === "publication") return m.git_sync_stop_publication_title();
-  if (stop.kind === "commit") return m.git_sync_stop_commit_title();
+  if (stop.kind === "commit")
+    return stop.unknown
+      ? m.git_sync_stop_commit_unknown()
+      : m.git_sync_stop_commit_title();
   if (stop.kind === "incoming") return m.git_sync_stop_incoming_title();
   if (stop.kind === "explicit_sync") return m.git_sync_stop_explicit_title();
   if (stop.kind !== "operation") return m.git_sync_stop_conflict_title();

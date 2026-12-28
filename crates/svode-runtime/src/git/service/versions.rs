@@ -2,13 +2,17 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
+use serde_json::{Value, json};
 use svode_core::git::GitError;
 use svode_core::git::autocommit::AutocommitService;
+use svode_core::git::path::{RootMode, normalize_repo_relative};
 use svode_core::git::versions::auto::{self, AutoVersions, Closing};
 use tokio::task::AbortHandle;
 
 use super::{GitService, GitSignal};
 use crate::error::AppError;
+use crate::git::{AutoVersionOutcome, AutoVersionSnapshot};
+use crate::local::LocalOwner;
 
 /// A content group closes after this long without changes; with the timer
 /// slack, a version comes well within the 2 minutes 1.E allows.
@@ -32,10 +36,107 @@ struct Schedule {
     wake: Option<Instant>,
     generation: u64,
     left: Vec<String>,
-    stopped: bool,
+    last: Option<LastVersion>,
     suspended: bool,
     held_by_runtime: bool,
     timer: Option<AbortHandle>,
+}
+
+struct LastVersion {
+    copy: String,
+    error: Option<Value>,
+}
+
+// Project admission already established the caller's authority. Identify
+// the physical copy without starting Git or keeping a descriptor per repo.
+fn copy_key(repo: &Path) -> Option<String> {
+    let mut key = LocalOwner::physical_directory_key(repo).ok()?;
+    let dot_git = repo.join(".git");
+    let metadata = dot_git.symlink_metadata().ok()?;
+    if metadata.is_dir() {
+        key.push('/');
+        key.push_str(&LocalOwner::physical_directory_key(&dot_git).ok()?);
+    } else if metadata.is_file() {
+        // A submodule or linked worktree may be reattached in place. Do
+        // not follow a gitdir supplied by project files to another path.
+        key.push_str(&gitfile_key(&dot_git)?);
+    } else {
+        return None;
+    }
+    Some(key)
+}
+
+fn gitfile_key(path: &Path) -> Option<String> {
+    use sha2::{Digest, Sha256};
+    use std::io::Read;
+
+    // Allow a full-length UTF-8 Windows path. Reject an oversized file even
+    // if it grew between opening the handle and reading the marker.
+    const LIMIT: u64 = 128 * 1024;
+    let mut options = std::fs::OpenOptions::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT;
+        options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+    }
+    let file = options.read(true).open(path).ok()?;
+    let metadata = file.metadata().ok()?;
+    if !metadata.is_file() || metadata.len() > LIMIT {
+        return None;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
+        if metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return None;
+        }
+    }
+    let mut bytes = Vec::new();
+    file.take(LIMIT + 1).read_to_end(&mut bytes).ok()?;
+    if bytes.len() as u64 != metadata.len() || !bytes.starts_with(b"gitdir: ") {
+        return None;
+    }
+    Some(format!("/file-{:x}", Sha256::digest(bytes)))
+}
+
+fn safe_sample(path: &str) -> bool {
+    !path.starts_with('~')
+        && !path.contains(['\\', ':'])
+        && !path.chars().any(char::is_control)
+        && normalize_repo_relative(path, RootMode::Reject).is_ok()
+}
+
+// Only retain the fields the commit warning needs. In particular neither
+// Git stderr nor arbitrary hook output belongs to the project signal.
+fn version_error(error: GitError) -> Value {
+    let kind = error.kind();
+    match error {
+        GitError::SaveFailed {
+            failure,
+            reason,
+            exit_code,
+            path_count,
+            path_sample,
+        } => {
+            let name = failure.repository;
+            let repository = (!name.contains('/') && safe_sample(&name)).then_some(name);
+            json!({
+                "kind": kind, "repository": repository, "stage": failure.stage,
+                "cause": failure.cause, "reason": reason, "exitCode": exit_code,
+                "pathCount": path_count, "pathSample": path_sample.filter(|path| safe_sample(path))
+            })
+        }
+        GitError::BranchBlocked { reason } => json!({"kind": kind, "reason": reason}),
+        GitError::VersionAuthorConflict => json!({"kind": kind}),
+        _ => json!({"kind": "general"}),
+    }
 }
 
 /// A timer to start: when, and the generation that keeps it current.
@@ -121,11 +222,16 @@ impl Planner {
         next.and_then(|next| self.arm(repo, now + next + SLACK))
     }
 
-    /// Record whether the repository shows the commit stop now; `true` when
-    /// that changed.
-    pub(crate) fn set_stopped(&mut self, repo: &Path, stopped: bool) -> bool {
+    /// Publish every refusal and the first known success of each copy.
+    fn record(&mut self, repo: &Path, copy: Option<String>, error: Option<Value>) -> bool {
         let schedule = self.repositories.entry(repo.to_path_buf()).or_default();
-        std::mem::replace(&mut schedule.stopped, stopped) != stopped
+        let notify = error.is_some()
+            || !schedule
+                .last
+                .as_ref()
+                .is_some_and(|last| Some(&last.copy) == copy.as_ref() && last.error.is_none());
+        schedule.last = copy.map(|copy| LastVersion { copy, error });
+        notify
     }
 
     fn suspend(&mut self, repo: &Path) {
@@ -135,6 +241,7 @@ impl Planner {
             }
             schedule.wake = None;
             schedule.suspended = true;
+            schedule.last = None;
         }
     }
 
@@ -152,6 +259,31 @@ fn enabled_repository(space: &Path) -> Option<PathBuf> {
 }
 
 impl GitService {
+    pub(crate) fn auto_version(&self, space: &Path) -> Result<AutoVersionSnapshot, AppError> {
+        let repo = repository_of(space).ok_or(AppError::RuntimeCapabilityUnavailable)?;
+        let copy = copy_key(&repo);
+        let outcome = self.plan_version(|planner| {
+            let last = planner
+                .repositories
+                .get(&repo)
+                .and_then(|schedule| schedule.last.as_ref())
+                .filter(|last| Some(&last.copy) == copy.as_ref());
+            match last {
+                None => AutoVersionOutcome::Unknown,
+                Some(LastVersion { error: None, .. }) => AutoVersionOutcome::Cleared,
+                Some(LastVersion {
+                    error: Some(error), ..
+                }) => AutoVersionOutcome::Stopped {
+                    error: error.clone(),
+                },
+            }
+        });
+        Ok(AutoVersionSnapshot {
+            repository: repo.to_string_lossy().into_owned(),
+            outcome,
+        })
+    }
+
     #[cfg(test)]
     pub(super) fn has_version_timer(&self, repo: &Path) -> bool {
         self.plan_version(|planner| {
@@ -302,18 +434,18 @@ impl GitService {
             Ok(AutoVersions::Off | AutoVersions::Held(_)) => return,
             Err(error) => {
                 tracing::warn!(kind = error.kind(), "automatic version refused");
-                let error = serde_json::to_value(AppError::from(error))
-                    .unwrap_or_else(|_| serde_json::json!({ "kind": "general" }));
-                (None, Some(error))
+                (None, Some(version_error(error)))
             }
         };
-        let (changed, wake) = self.plan_version(|planner| {
+        let repo = repo.canonicalize().unwrap_or(repo);
+        let copy = copy_key(&repo);
+        let (notify, wake) = self.plan_version(|planner| {
             (
-                planner.set_stopped(&repo, error.is_some()),
+                planner.record(&repo, copy, error.clone()),
                 planner.finished(&repo, next, Instant::now()),
             )
         });
-        if changed || error.is_some() {
+        if notify {
             self.publish_repository_signal(&repo, |project_path| GitSignal::AutoVersion {
                 project_path,
                 repository: repo.to_string_lossy().into_owned(),
@@ -354,6 +486,151 @@ fn timer_closing(left: Vec<String>) -> Closing {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn auto_version_snapshot_follows_only_completed_attempts_of_this_physical_copy() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap().join("repo");
+        let nested = root.join("inline");
+        std::fs::create_dir_all(root.join(".git")).unwrap();
+        std::fs::create_dir(&nested).unwrap();
+        let (service, host) = super::super::tests::service(temp.path());
+        let snapshot = || serde_json::to_value(service.auto_version(&root).unwrap()).unwrap();
+        let done = |commits| {
+            Ok(AutoVersions::Done {
+                commits,
+                next: None,
+            })
+        };
+        assert_eq!(snapshot(), json!({"repository":root, "state":"unknown"}));
+        service.settle_version(root.clone(), done(0));
+        assert_eq!(snapshot()["state"], "cleared");
+        service.settle_version(root.clone(), done(1));
+        service.settle_version(
+            root.clone(),
+            Err(GitError::General("private output".into())),
+        );
+        assert_eq!(snapshot()["error"], json!({"kind":"general"}));
+        service.settle_version(root.clone(), Err(GitError::VersionAuthorConflict));
+        let stopped = snapshot();
+        assert_eq!(stopped["state"], "stopped");
+        assert_eq!(
+            stopped["error"],
+            json!({"kind":"git_version_author_conflict"})
+        );
+        for result in [AutoVersions::Off, AutoVersions::Held(auto::Held::Turn)] {
+            service.settle_version(root.clone(), Ok(result));
+            assert_eq!(snapshot(), stopped);
+        }
+        service.retire_project_paths([root.clone()].into(), [nested.clone()].into());
+        assert_eq!(
+            serde_json::to_value(service.auto_version(&nested).unwrap()).unwrap(),
+            stopped
+        );
+        service.settle_version(root.clone(), done(0));
+        assert_eq!(snapshot()["state"], "cleared");
+        service.settle_version(root.clone(), Err(GitError::VersionAuthorConflict));
+        service.settle_version(root.clone(), done(1));
+        assert_eq!(snapshot()["state"], "cleared");
+        {
+            let signals = host.signals.lock().unwrap();
+            let events = signals
+                .iter()
+                .filter_map(|signal| match signal {
+                    GitSignal::AutoVersion { error, .. } => Some(error.clone()),
+                    _ => None,
+                })
+                .collect::<Vec<_>>();
+            assert_eq!(
+                events,
+                vec![
+                    None,
+                    Some(json!({"kind":"general"})),
+                    Some(stopped["error"].clone()),
+                    None,
+                    Some(stopped["error"].clone()),
+                    None
+                ]
+            );
+        }
+        service.retire_project_paths([root.clone()].into(), HashSet::new());
+        assert_eq!(snapshot()["state"], "unknown");
+        service.settle_version(root.clone(), done(0));
+        std::fs::rename(&root, temp.path().join("previous")).unwrap();
+        std::fs::create_dir_all(root.join(".git")).unwrap();
+        assert_eq!(snapshot()["state"], "unknown");
+    }
+
+    #[test]
+    fn auto_version_gitfile_detects_same_size_and_time_reattachment() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let gitfile = root.join(".git");
+        std::fs::write(&gitfile, "gitdir: ../.git/modules/child\n").unwrap();
+        let previous = copy_key(root).unwrap();
+        let before = gitfile.metadata().unwrap();
+        std::fs::write(&gitfile, "gitdir: ../.git/modules/other\n").unwrap();
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&gitfile)
+            .unwrap()
+            .set_modified(before.modified().unwrap())
+            .unwrap();
+        let after = gitfile.metadata().unwrap();
+        assert_eq!(before.modified().unwrap(), after.modified().unwrap());
+        assert_eq!(before.len(), after.len());
+        assert_ne!(copy_key(root).unwrap(), previous);
+        std::fs::write(&gitfile, vec![b'a'; 128 * 1024 + 1]).unwrap();
+        assert!(copy_key(root).is_none());
+        #[cfg(unix)]
+        {
+            let target = root.join("elsewhere");
+            std::fs::write(&target, "gitdir: elsewhere\n").unwrap();
+            std::fs::remove_file(&gitfile).unwrap();
+            std::os::unix::fs::symlink(&target, &gitfile).unwrap();
+            assert!(gitfile_key(&gitfile).is_none());
+        }
+    }
+
+    #[test]
+    fn auto_version_snapshot_excludes_stderr_and_host_paths() {
+        use svode_core::git::diagnostics::{GitFailure, GitStage};
+        let failure = |path: &str| {
+            version_error(GitError::SaveFailed {
+                failure: GitFailure::from_output(
+                    Path::new("/private/repo"),
+                    GitStage::Commit,
+                    "hook output with secret",
+                    true,
+                ),
+                reason: "command_failed",
+                exit_code: Some(1),
+                path_count: 2,
+                path_sample: Some(path.into()),
+            })
+        };
+        let error = failure("notes/Diary.md");
+        assert_eq!(error["pathSample"], "notes/Diary.md");
+        assert_eq!(error["cause"], "hook");
+        assert_eq!(error["pathCount"], 2);
+        assert!(!error.to_string().contains("secret"));
+        for unsafe_path in [
+            "/private/user",
+            "../token",
+            r"C:\private",
+            "C:/user",
+            "https://key@host",
+            "a\nb",
+        ] {
+            assert!(failure(unsafe_path)["pathSample"].is_null());
+        }
+        assert_eq!(
+            version_error(GitError::BranchBlocked {
+                reason: svode_core::git::branch::BranchBlockReason::Configuration
+            })["reason"],
+            "configuration"
+        );
+    }
 
     fn repo() -> PathBuf {
         PathBuf::from("/project")
@@ -398,13 +675,15 @@ mod tests {
         let (_, generation) = planner.touched(&repo(), now).unwrap();
         planner.take(&repo(), generation).unwrap();
         // The check failed: no timer follows from it.
-        assert!(planner.set_stopped(&repo(), true));
+        assert!(planner.record(&repo(), Some("a".into()), Some(json!({}))));
         assert_eq!(planner.finished(&repo(), None, now), None);
-        assert!(!planner.set_stopped(&repo(), true));
+        assert!(planner.record(&repo(), Some("a".into()), Some(json!({}))));
         // The next change of a group plans exactly one attempt.
         let (_, generation) = planner.touched(&repo(), now).expect("next closing");
         assert_eq!(planner.touched(&repo(), now), None);
         planner.take(&repo(), generation).unwrap();
-        assert!(planner.set_stopped(&repo(), false));
+        assert!(planner.record(&repo(), Some("a".into()), None));
+        assert!(!planner.record(&repo(), Some("a".into()), None));
+        assert!(planner.record(&repo(), Some("b".into()), None));
     }
 }

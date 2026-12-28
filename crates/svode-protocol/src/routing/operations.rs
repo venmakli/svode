@@ -194,6 +194,7 @@ routes! {
         git_set_remote: Space Change, Target::Space("spacePath", Optional), Some(&[("spacePath", SpacePath), ("projectPath", ProjectPath)]);
         git_push: Space Change, Target::Space("spacePath", Absent), Some(&[("spacePath", SpacePath)]);
         git_status: Space Read, Target::Space("spacePath", Absent), Some(&[("spacePath", SpacePath)]);
+        git_auto_version: Space Read, Target::Space("spacePath", Absent), Some(&[("spacePath", SpacePath)]);
         git_sync_preflight: Space Read, Target::Space("spacePath", Absent), Some(&[("spacePath", SpacePath)]);
         git_fetch_status: Space Change, Target::Space("spacePath", Absent), Some(&[("spacePath", SpacePath)]);
         git_commit_file: Space Change, Target::Space("spacePath", Optional), Some(&[("spacePath", SpacePath), ("projectPath", ProjectPath)]);

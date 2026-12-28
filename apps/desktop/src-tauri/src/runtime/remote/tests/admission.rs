@@ -51,6 +51,7 @@ async fn accept_requests(
         assert_eq!(operation, name);
         let value = match name {
             "list_spaces" => json!([]),
+            "git_auto_version" => json!({"repository":"./", "state":"cleared"}),
             "agent_sessions_hold_catalog" => json!(3),
             "read_page" => json!({"body": "Served page"}),
             "interest" | "watch_space" => Value::Null,
@@ -66,6 +67,55 @@ async fn accept_requests(
         .await;
     }
     channel
+}
+
+#[tokio::test]
+async fn auto_version_read_is_negotiated_on_each_git_connection() {
+    let dir = tempfile::Builder::new()
+        .prefix("sv-git-")
+        .tempdir_in("/tmp")
+        .unwrap();
+    let host = Arc::new(RuntimeHost::open(dir.path()).unwrap());
+    let LocalStart::Serve(listener) = start_or_connect(host.clone()).await.unwrap() else {
+        panic!()
+    };
+    let root = dir.path().join("project");
+    fs::create_dir(&root).unwrap();
+    let _claim = listener.owner().claim_project(&root).unwrap();
+    let route = Arc::new(RemoteProject::local(
+        root.clone(),
+        root.canonicalize().unwrap(),
+        host.local_project_address("project".into()),
+        Arc::new(LocalControl::new(dir.path(), "test")),
+    ));
+    tokio::time::timeout(Duration::from_secs(10), async {
+        for supported in [false, true, false] {
+            let mut capabilities = vec![
+                Capability::ProjectDetails,
+                Capability::Pages,
+                Capability::Git,
+            ];
+            let mut requests = vec!["interest", "interest", "list_spaces"];
+            if supported {
+                capabilities.push(Capability::GitAutoVersion);
+                requests.push("git_auto_version");
+            }
+            let window = async {
+                route.state.lock().await.session.recovery.retry_now(false);
+                let result = call(&route, "git_auto_version", json!({"spacePath":root})).await;
+                if supported {
+                    assert_eq!(result, json!({"repository":root, "state":"cleared"}));
+                } else {
+                    assert!(result.is_null());
+                }
+                route.connect().await.unwrap().disconnect();
+            };
+            tokio::join!(window, serve(&listener, &host, &capabilities, &requests));
+        }
+    })
+    .await
+    .unwrap();
+    route.close();
 }
 
 #[tokio::test]

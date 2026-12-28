@@ -414,7 +414,8 @@ impl Signal {
         #[cfg(windows)]
         {
             let path = match self {
-                Self::Actors(ActorSignal::CatalogInvalidated { project_path, .. }) => project_path,
+                Self::Actors(ActorSignal::CatalogInvalidated { project_path, .. })
+                | Self::Git(GitSignal::AutoVersion { project_path, .. }) => project_path,
                 Self::Git(GitSignal::Committed { space_path, .. }) => space_path,
                 _ => return false,
             };
@@ -431,7 +432,9 @@ impl Signal {
                 plain
             };
             accepts(match self {
-                Self::Actors(_) => SignalTarget::Project(other),
+                Self::Actors(_) | Self::Git(GitSignal::AutoVersion { .. }) => {
+                    SignalTarget::Project(other)
+                }
                 _ => SignalTarget::FileWatch(other),
             })
         }

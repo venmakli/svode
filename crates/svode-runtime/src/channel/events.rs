@@ -372,6 +372,67 @@ mod tests {
     use svode_protocol::ProjectAddress;
 
     #[tokio::test]
+    async fn auto_version_signal_and_snapshot_share_the_issued_project_address() {
+        use crate::git::{AutoVersionOutcome, AutoVersionSnapshot};
+        let paths: &[(&str, &str)] = if cfg!(windows) {
+            &[
+                (r"C:\Project", r"\\?\C:\Project"),
+                (r"\\?\C:\Project", r"C:\Project"),
+            ]
+        } else {
+            &[("/project", "/project")]
+        };
+        for &(root, observed) in paths {
+            let subscriptions = SignalSubscriptions::default();
+            let queue = Arc::new(SignalQueue::default());
+            let interests = Interests::connect(&subscriptions, queue.clone());
+            let issued = RequestAddress::Project {
+                project: ProjectAddress {
+                    machine_id: uuid::Uuid::new_v4(),
+                    project_id: "A".into(),
+                },
+            };
+            interests
+                .set(
+                    issued.clone(),
+                    &ResolvedAddress::Project(root.into()),
+                    Capability::Git,
+                    true,
+                )
+                .unwrap();
+            let child = std::path::Path::new(observed).join("notes");
+            let mut snapshot = serde_json::to_value(AutoVersionSnapshot {
+                repository: child.to_string_lossy().into_owned(),
+                outcome: AutoVersionOutcome::Cleared,
+            })
+            .unwrap();
+            crate::git::channel_projection::project_paths(
+                std::path::Path::new(root),
+                &mut snapshot,
+            )
+            .unwrap();
+            assert_eq!(snapshot["repository"], "./notes");
+            for path in [format!("{observed}B"), observed.to_owned()] {
+                subscriptions.publish(&Signal::Git(GitSignal::AutoVersion {
+                    project_path: path.clone(),
+                    repository: child.to_string_lossy().into_owned(),
+                    error: None,
+                }));
+                let event = queue.pending.lock().unwrap().pop();
+                if path == observed {
+                    assert!(
+                        matches!(event, Some(SignalNotification::Changed { address, name, evidence })
+                        if address == issued && name == "git:auto-version" && evidence["projectPath"] == "./"
+                            && evidence["repository"] == snapshot["repository"] && evidence["error"].is_null())
+                    );
+                } else {
+                    assert!(event.is_none());
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn git_observer_drive_paths_match_only_the_issued_interests() {
         let subscriptions = SignalSubscriptions::default();
         let queue = Arc::new(SignalQueue::default());

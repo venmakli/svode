@@ -1100,6 +1100,7 @@
   "git_sync_stop_publication_commit": "Commit",
   "git_sync_stop_publication_hint": "Fix the file and commit it — the next sync publishes the commits.",
   "git_sync_stop_commit_title": "Automatic commit failed",
+  "git_sync_stop_commit_unknown": "Automatic commit outcome unknown",
   "git_sync_stop_commit_hint": "Sync doesn’t send uncommitted edits. Review them in Changes.",
   "git_sync_stop_incoming_title": "Conflict with colleagues' changes",
   "git_sync_stop_incoming_description": "Incoming changes overlap with yours, so Svode did not start a merge and published nothing. Keep working; when you are ready, sync and resolve the conflicts.",

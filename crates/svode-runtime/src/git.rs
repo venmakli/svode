@@ -201,6 +201,21 @@ pub struct FanoutPreviewEntry {
     pub will_replace: bool,
 }
 
+#[derive(Debug, Clone, Serialize)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub enum AutoVersionOutcome {
+    Unknown,
+    Cleared,
+    Stopped { error: serde_json::Value },
+}
+
+#[derive(Debug, Serialize)]
+pub struct AutoVersionSnapshot {
+    pub repository: String,
+    #[serde(flatten)]
+    pub outcome: AutoVersionOutcome,
+}
+
 /// Cross-window invalidations from the current Git and watcher owners.
 #[derive(Debug, Clone, Serialize)]
 #[serde(tag = "name", content = "payload", rename_all_fields = "camelCase")]
@@ -312,6 +327,8 @@ operations! {
           -> GitStatus, SharedError;
         GitStatus => git_status(space_path: String, remote_counts: Option<bool>)
           -> GitStatus, AppError;
+        GitAutoVersion => git_auto_version(space_path: String)
+          -> AutoVersionSnapshot, AppError;
         GitSyncPreflight => git_sync_preflight(space_path: String)
           -> Option<sync::SyncResult>, AppError;
         GitFetchStatus => git_fetch_status(space_path: String)

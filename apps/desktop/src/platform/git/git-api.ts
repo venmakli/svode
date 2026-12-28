@@ -452,11 +452,15 @@ export function listenGitPublication(
   });
 }
 
-/**
- * The result of automatic content versions of a repository (Stage 11 1.E):
- * the refused commit as the error of a save, or `null` when versions land
- * again.
- */
+/** Null exclusively identifies an older server without the snapshot read. */
+export function getGitAutoVersion(spacePath: string) {
+  return invokeRuntime<
+    | { repository: string; state: "unknown" | "cleared" }
+    | { repository: string; state: "stopped"; error: unknown }
+    | null
+  >("git_auto_version", { spacePath });
+}
+
 export function listenGitAutoVersion(
   projectPath: string,
   handler: (event: { repository: string; error: unknown }) => void,

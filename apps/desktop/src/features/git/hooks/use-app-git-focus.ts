@@ -1,6 +1,5 @@
 import { listenPublicationOutcomes } from "../api/git-publication-actions";
 import { listenGitOperationOutcomes } from "../api/git-operation-events";
-import { listenAutoVersionOutcomes } from "../api/git-auto-version-actions";
 import { listenGitTransfers } from "../api/git-transfer-events";
 import { useEffect, useRef } from "react";
 import {
@@ -42,11 +41,7 @@ export function useAppGitFocus() {
     outcome.retain();
 
     const stops: (() => void)[] = [];
-    const listeners = [
-      listenPublicationOutcomes,
-      listenAutoVersionOutcomes,
-      listenGitTransfers,
-    ];
+    const listeners = [listenPublicationOutcomes, listenGitTransfers];
     monitoring.current = Promise.all([
       outcome.ready.catch((error: unknown) => {
         console.warn("Failed to monitor Git operations:", error);
