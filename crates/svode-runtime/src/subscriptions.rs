@@ -75,7 +75,7 @@ impl SignalSubscriptions {
             .lock()
             .expect("runtime subscription mutex poisoned")
             .values()
-            .filter(|subscriber| subscriber.interested(signal.target()))
+            .filter(|subscriber| subscriber.interested(signal))
             .cloned()
             .collect();
         for subscriber in subscribers {
@@ -121,7 +121,7 @@ impl SignalSubscriber {
 
     /// Send capability-private change evidence to its issuing connection only.
     pub fn send_owned(&self, signal: &Signal) {
-        if self.interested(signal.target()) {
+        if self.interested(signal) {
             (self.send)(signal);
         }
     }
@@ -281,7 +281,7 @@ impl SignalSubscriber {
         Ok(())
     }
 
-    fn interested(&self, target: SignalTarget<'_>) -> bool {
+    fn interested(&self, signal: &Signal) -> bool {
         let state = self
             .scopes
             .lock()
@@ -289,7 +289,7 @@ impl SignalSubscriber {
         let Some(scopes) = state.as_ref() else {
             return false;
         };
-        match target {
+        signal.matches_target(|target| match target {
             SignalTarget::Host => scopes.contains(&SignalScope::Host) || scopes.contains(&SignalScope::ExecutionHost),
             SignalTarget::Project(project) => scopes.iter().any(|scope| {
                 matches!(scope, SignalScope::Project { project: observed } if observed == project)
@@ -313,7 +313,7 @@ impl SignalSubscriber {
                     } => project == observed_project && space == observed_space,
                 })
             }
-        }
+        })
     }
 
     fn disconnect(&self) -> u64 {

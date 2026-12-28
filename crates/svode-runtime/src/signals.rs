@@ -404,6 +404,41 @@ impl Signal {
         }
     }
 
+    /// Match delivery without changing the address issued to a client or the
+    /// key of its watch lease. These Git observers publish display paths on
+    /// Windows while the channel subscribes with verbatim drive paths.
+    pub(crate) fn matches_target(&self, accepts: impl Fn(SignalTarget<'_>) -> bool) -> bool {
+        if accepts(self.target()) {
+            return true;
+        }
+        #[cfg(windows)]
+        {
+            let path = match self {
+                Self::Actors(ActorSignal::CatalogInvalidated { project_path, .. }) => project_path,
+                Self::Git(GitSignal::Committed { space_path, .. }) => space_path,
+                _ => return false,
+            };
+            let plain = path.strip_prefix(r"\\?\").unwrap_or(path);
+            if !matches!(plain.as_bytes(), [drive, b':', b'\\', ..] if drive.is_ascii_alphabetic())
+            {
+                return false;
+            }
+            let prefixed;
+            let other = if plain == path {
+                prefixed = format!(r"\\?\{plain}");
+                &prefixed
+            } else {
+                plain
+            };
+            accepts(match self {
+                Self::Actors(_) => SignalTarget::Project(other),
+                _ => SignalTarget::FileWatch(other),
+            })
+        }
+        #[cfg(not(windows))]
+        false
+    }
+
     pub fn target(&self) -> SignalTarget<'_> {
         match self {
             Self::DeviceAgents(_) => SignalTarget::Host,

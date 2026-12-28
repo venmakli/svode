@@ -71,10 +71,9 @@ impl<'a> Interests<'a> {
         let targets = Arc::new(Mutex::new(Vec::<Interest>::new()));
         let delivered = targets.clone();
         let (generation, _) = subscriptions.connect(&executor, &client, move |signal| {
-            let target = signal.target();
             for interest in delivered.lock().unwrap().iter() {
                 if interest.capability == signal.capability()
-                    && matches_scope(&interest.resolved, &target)
+                    && signal.matches_target(|target| matches_scope(&interest.resolved, &target))
                 {
                     queue.push(notification(
                         interest.issued.clone(),
@@ -362,5 +361,104 @@ fn notification(
             evidence,
         },
         None => SignalNotification::Refresh,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{git::GitSignal, signals::ActorSignal};
+    use svode_core::actors::resolver::ActorInvalidationPayload;
+    use svode_protocol::ProjectAddress;
+
+    #[tokio::test]
+    async fn git_observer_drive_paths_match_only_the_issued_interests() {
+        let subscriptions = SignalSubscriptions::default();
+        let queue = Arc::new(SignalQueue::default());
+        let interests = Interests::connect(&subscriptions, queue.clone());
+        let project = ProjectAddress {
+            machine_id: uuid::Uuid::new_v4(),
+            project_id: "A".into(),
+        };
+        let issued = RequestAddress::Project {
+            project: project.clone(),
+        };
+        let watched = RequestAddress::Space {
+            project,
+            space_id: None,
+        };
+        let canonical = r"\\?\C:\Root\A";
+        let resolved = ResolvedAddress::Space {
+            project: canonical.into(),
+            space: canonical.into(),
+        };
+        interests
+            .set(
+                issued.clone(),
+                &ResolvedAddress::Project(canonical.into()),
+                Capability::Actors,
+                true,
+            )
+            .unwrap();
+        interests
+            .set(watched.clone(), &resolved, Capability::Pages, true)
+            .unwrap();
+        let pop = || queue.pending.lock().unwrap().pop();
+        let actors = |path: &str| {
+            Signal::Actors(ActorSignal::CatalogInvalidated {
+                project_path: path.into(),
+                evidence: ActorInvalidationPayload {
+                    repository_id: "repo".into(),
+                    generation: None,
+                },
+            })
+        };
+        let git = |path: &str| {
+            Signal::Git(GitSignal::Committed {
+                space_path: path.into(),
+                repo_path: path.into(),
+            })
+        };
+        subscriptions.publish(&git(canonical));
+        assert!(pop().is_none());
+        interests
+            .set(watched.clone(), &resolved, Capability::Git, true)
+            .unwrap();
+        for path in [
+            r"C:\Root\AB",
+            r"C:\Root\a",
+            r"D:\Root\A",
+            r"C:Root\A",
+            r"C:\Root\A\child",
+        ] {
+            subscriptions.publish(&actors(path));
+            subscriptions.publish(&git(path));
+            assert!(pop().is_none());
+        }
+        let plain = r"C:\Root\A";
+        subscriptions.publish(&Signal::Git(GitSignal::SpaceDirty {
+            space: plain.into(),
+            affects_tree: false,
+        }));
+        assert!(pop().is_none());
+        for path in [canonical, plain] {
+            subscriptions.publish(&actors(path));
+            subscriptions.publish(&git(path));
+            if path == canonical || cfg!(windows) {
+                assert!(
+                    matches!(pop(), Some(SignalNotification::Changed { address, name, evidence })
+                    if address == issued && name == "actors:invalidated" && evidence["projectPath"] == path)
+                );
+                assert!(
+                    matches!(pop(), Some(SignalNotification::Changed { address, name, .. })
+                    if address == watched && name == "git:committed")
+                );
+            }
+            assert!(pop().is_none());
+        }
+        drop(interests);
+        subscriptions.publish(&actors(plain));
+        subscriptions.publish(&git(plain));
+        assert!(pop().is_none());
     }
 }
