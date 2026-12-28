@@ -1819,3 +1819,245 @@ async fn actual_windows_permanent_fixture_handoff_and_remove() {
     .await
     .expect("bounded permanent Windows fixture");
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn df423f_windows() {
+    fn git(path: &Path, args: &[&str]) {
+        let out = std::process::Command::new("git")
+            .current_dir(path)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "git {}: {}",
+            args[0],
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    fn count(process: &FixtureProcess) -> u32 {
+        use windows_sys::Win32::System::Threading::GetProcessHandleCount;
+        let mut handles = 0;
+        // SAFETY: this is the authenticated process's live query handle with a writable result.
+        assert_ne!(
+            unsafe { GetProcessHandleCount(process.handle.as_raw_handle(), &mut handles) },
+            0,
+            "{}",
+            std::io::Error::last_os_error()
+        );
+        assert!(handles > 0);
+        handles
+    }
+
+    async fn actor(client: &ChannelClient) -> String {
+        loop {
+            if let svode_protocol::SignalNotification::Changed { name, evidence, .. } =
+                client.next_signal().await.unwrap()
+                && name == "actors:invalidated"
+                && let Some(id) = evidence["repositoryId"].as_str()
+            {
+                return id.to_owned();
+            }
+        }
+    }
+
+    async fn call(client: &ChannelClient, scope: RequestAddress, op: &str, params: Value) -> Value {
+        client
+            .call(scope, op, object(params))
+            .await
+            .unwrap_or_else(|e| panic!("{op} failed: {e:?}"))
+    }
+
+    let fixture = tempfile::tempdir().unwrap();
+    let installation = Installation::isolated();
+    let host = RuntimeHost::open(installation.config()).unwrap();
+    let mut projects = Vec::new();
+    for (name, children) in [("A", 5), ("B", 4), ("C", 4)] {
+        let root = fixture.path().join(name);
+        make_project(&root, &format!("Project {name}"));
+        let mut ids = vec![None];
+        for i in 1..=children {
+            let child = format!("child{i}");
+            scaffold::scaffold(
+                &root.join(&child),
+                &child,
+                "",
+                "",
+                scaffold::Storage::Inherited,
+            )
+            .unwrap();
+            ids.push(Some(
+                scaffold::connect_child(&root, &child, &child, "", None)
+                    .unwrap()
+                    .id,
+            ));
+        }
+        git(&root, &["config", "--local", "user.name", "Test"]);
+        git(
+            &root,
+            &["config", "--local", "user.email", "first@example.test"],
+        );
+        git(&root, &["config", "--local", "commit.gpgsign", "false"]);
+        svode_core::git::ops::ensure_svode_gitignore(&root).unwrap();
+        svode_core::git::policy::write_user_policy(&root, &Default::default()).unwrap();
+        git(&root, &["add", "--all"]);
+        git(&root, &["commit", "-qm", "Base"]);
+        let bare = fixture.path().join(format!("{name}.git"));
+        fs::create_dir(&bare).unwrap();
+        git(&bare, &["init", "--bare", "-q"]);
+        git(&root, &["remote", "add", "origin", bare.to_str().unwrap()]);
+        git(&root, &["push", "-u", "origin", "HEAD"]);
+        let address = register(&installation, &host, &root, name);
+        projects.push((root, ids, address));
+    }
+    installation.seed_server_profile().await;
+    let control = LocalControl::new(installation.config(), "windows-df423f");
+    let mut server = installation.command().spawn().unwrap();
+    let first = ready(&control).await;
+    let instance = first.hello().instance_id;
+    let process = FixtureProcess::observe(&installation, &control, &first).await;
+    assert_eq!(server.id(), Some(process.pid));
+    println!(
+        "DF423F --fixture-foreground Interface PID={} instance={instance}",
+        process.pid
+    );
+    let mut homes = Vec::new();
+    for (step, index) in [0, 1, 2, 0, 0, 0].into_iter().enumerate() {
+        let (root, ids, expected) = &projects[index];
+        let client = control.join_only().await.unwrap().unwrap();
+        assert_eq!(client.hello().instance_id, instance);
+        let address = open(&client, root).await.unwrap();
+        assert_eq!(&address, expected);
+        if step == 0 {
+            client
+                .set_signal_interest(project_scope(&address), Capability::Actors, true)
+                .await
+                .unwrap();
+        }
+        let scopes = ids
+            .iter()
+            .map(|id| RequestAddress::Space {
+                project: address.clone(),
+                space_id: id.clone(),
+            })
+            .collect::<Vec<_>>();
+        for (i, scope) in scopes.iter().enumerate() {
+            client
+                .set_signal_interest(scope.clone(), Capability::Pages, true)
+                .await
+                .unwrap();
+            call(&client, scope.clone(), "watch_space", json!({})).await;
+            if step == 0 && i == 0 {
+                let before = timeout(Duration::from_secs(30), actor(&client))
+                    .await
+                    .expect("initial Git resolution");
+                timeout(Duration::from_secs(20), async {
+                    while timeout(Duration::from_millis(750), actor(&client))
+                        .await
+                        .is_ok()
+                    {}
+                })
+                .await
+                .expect("Git quiet period");
+                git(
+                    root,
+                    &["config", "--local", "user.email", "changed@example.test"],
+                );
+                let after = timeout(Duration::from_secs(30), actor(&client))
+                    .await
+                    .expect("Git event");
+                assert_eq!(before, after);
+                println!(
+                    "DF423F actors:invalidated after git config --local user.email for same repository"
+                );
+            }
+        }
+        assert!(
+            call(&client, space(&address), "list_tree_children", json!({}))
+                .await
+                .is_array()
+        );
+        assert!(
+            page(&client, &address).await.unwrap()["body"]
+                .as_str()
+                .unwrap()
+                .contains("Project")
+        );
+        println!(
+            "DF423F step={step} project={index} watch_space={} tree+README OK HANDLE={}",
+            ids.len(),
+            count(&process)
+        );
+        if step >= 3 {
+            let report = call(
+                &client,
+                space(&address),
+                "git_sync",
+                json!({"background":false}),
+            )
+            .await;
+            assert_eq!(
+                report["type"], "success",
+                "Git sync result {:?}",
+                report["type"]
+            );
+            println!("DF423F Git {} success", step - 2);
+        }
+        for scope in scopes {
+            call(&client, scope, "unwatch_space", json!({})).await;
+        }
+        client.close().await.unwrap();
+        sleep(Duration::from_secs(2)).await;
+        let handles = count(&process);
+        assert_eq!(status(&first).await.unwrap().instance_id, instance);
+        println!("DF423F Home after 2s step={step} HANDLE={handles}");
+        if step >= 2 {
+            homes.push(handles);
+        }
+    }
+    println!("DF423F warm baseline+3 Home HANDLE={homes:?}");
+    let (a, _, address) = &projects[0];
+    let last = control.join_only().await.unwrap().unwrap();
+    assert_eq!(last.hello().instance_id, instance);
+    assert_eq!(&open(&last, a).await.unwrap(), address);
+    assert!(
+        call(&last, space(address), "list_tree_children", json!({}))
+            .await
+            .is_array()
+    );
+    assert_eq!(page(&last, address).await.unwrap()["body"], "Project A");
+    println!("DF423F new Interface Hello + tree + README same instance");
+    let agent = local::connect_agent_with_context(
+        installation.config(),
+        Placement::Standalone,
+        "windows-df423f",
+        svode_protocol::AgentHelloContext {
+            project_path: Some(a.to_str().unwrap().into()),
+            caller_cwd: Some(a.to_str().unwrap().into()),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(agent.hello().instance_id, instance);
+    let catalog = agent.agent_catalogue().await.unwrap();
+    assert!(
+        catalog
+            .iter()
+            .any(|tool| tool.definition["name"] == "read_page")
+    );
+    println!(
+        "DF423F Agent bridge same instance, catalogue={} includes read_page",
+        catalog.len()
+    );
+    agent.close().await.unwrap();
+    last.close().await.unwrap();
+    assert!(matches!(
+        request_stop(&first, None).await.unwrap(),
+        StopOutcome::Stopping
+    ));
+    process.exited(0).await;
+    assert!(server.wait().await.unwrap().success());
+    println!("DF423F clean Stop, exit 0");
+}
