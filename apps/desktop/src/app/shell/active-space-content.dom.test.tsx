@@ -6,6 +6,7 @@ import { act, useEffect, type ReactNode } from "react";
 import { createRoot } from "react-dom/client";
 import { JSDOM } from "jsdom";
 import { clearNativeMocks, mockNativeIpc } from "@/platform/native/testing";
+import type { SpaceInfo } from "@/features/space";
 import type {
   ScopeOpenIntent,
   ScopeOwnerKey,
@@ -41,30 +42,36 @@ if (process.env.SVODE_ACTIVE_CONTENT_TEST !== "1") {
   const describe = (owner: ScopeOwnerRef) =>
     `${owner.identityKind}:${owner.readmePath}:${owner.capabilities.join(",")}`;
   const realSpace = await import("@/features/space");
+  const useWindowSpace = realSpace.useSpace;
+  let liveWindow = false;
   mock.module("@/features/space", () => ({
     ...realSpace,
-    useSpace: () => ({
-      fileTrees: treeLoaded ? { root: tree } : {},
-      rootSpaces: [
-        {
-          id: "root",
-          name: "Root",
-          icon: "",
-          description: "",
-          path: spacePath,
-          hasSpaces: false,
-          hasSchema: false,
-          lastOpened: null,
-          status: "ready",
-          lfsState: "n/a",
-          ...(degradedRoot ? { configUnreadable: { kind: "notJson" } } : {}),
-        },
-      ],
-      spaces: [],
-      activeRootId: "root",
-      activeRootDegradedRoute: degradedRoot,
-      activeRootPath: spacePath,
-    }),
+    useSpace: () => {
+      const state = useWindowSpace();
+      if (liveWindow) return state;
+      return {
+        fileTrees: treeLoaded ? { root: tree } : {},
+        rootSpaces: [
+          {
+            id: "root",
+            name: "Root",
+            icon: "",
+            description: "",
+            path: spacePath,
+            hasSpaces: false,
+            hasSchema: false,
+            lastOpened: null,
+            status: "ready",
+            lfsState: "n/a",
+            ...(degradedRoot ? { configUnreadable: { kind: "notJson" } } : {}),
+          },
+        ],
+        spaces: [],
+        activeRootId: "root",
+        activeRootDegradedRoute: degradedRoot,
+        activeRootPath: spacePath,
+      };
+    },
   }));
   const realSpaceShell = await import("@/features/space/app-shell");
   mock.module("@/features/space/app-shell", () => ({
@@ -127,6 +134,8 @@ if (process.env.SVODE_ACTIVE_CONTENT_TEST !== "1") {
       return (
         <div
           data-scope-owner={describe(owner)}
+          data-project={owner.projectPath}
+          data-space={owner.spacePath}
           data-previous-owner-key={previousOwnerKey ?? ""}
           data-session-key={sessionKey ?? ""}
           data-open-request-key={openRequestKey ?? ""}
@@ -186,6 +195,7 @@ if (process.env.SVODE_ACTIVE_CONTENT_TEST !== "1") {
     openScopeOwner,
     closeActiveContent,
     getActiveContentSelection,
+    registerActiveContentDeactivation,
     retargetActiveContent,
     retargetActiveContentInside,
     retargetActiveOwnerInside,
@@ -529,6 +539,139 @@ if (process.env.SVODE_ACTIVE_CONTENT_TEST !== "1") {
     } finally {
       degradedRoot = false;
       await host.cleanup();
+    }
+  });
+
+  test("a Space home follows this window's project, access and recovery without another selection", async () => {
+    const f = await fixture(() => {
+      throw new Error("no owner facts are read");
+    });
+    const m = await import("@/paraglide/messages.js");
+    const { getLocale, setLocale } = await import("@/paraglide/runtime.js");
+    const previousLocale = getLocale();
+    const { getSpaceSnapshot } = realSpace;
+    const project: SpaceInfo = {
+      id: "a",
+      path: "/a",
+      name: "Alpha",
+      icon: "",
+      description: "",
+      hasSpaces: true,
+      hasSchema: false,
+      lastOpened: null,
+      status: "ready",
+      lfsState: "n/a",
+    };
+    const other = { ...project, id: "b", path: "/b", name: "Beta" };
+    const child = { ...project, id: "docs", path: "/a/docs", name: "Docs" };
+    let listed = project;
+    let nested = child;
+    const openings: string[] = [];
+    mockNativeIpc(
+      (command, args) => {
+        if (command === "list_projects") return [listed, other];
+        if (command === "open_project") {
+          const { id } = args as { id: string };
+          openings.push(id);
+          if (id === other.id) return { kind: "otherWindow" };
+          return { kind: "opened", config: project, project };
+        }
+        if (command === "list_spaces") return [nested];
+        if (command === "mcp_set_active_context") return null;
+        if (command === "retry_local_home") return null;
+        if (
+          command === "list_tree_children" ||
+          command === "navigation_expanded_paths"
+        )
+          return [];
+        throw new Error(`Unexpected IPC: ${command}`);
+      },
+      { shouldMockEvents: true },
+    );
+    const unavailable = () => {
+      expect(f.query("[data-scope-owner]")).toBeNull();
+      expect(f.query("[data-empty]")).toBeNull();
+      expect(f.query("[data-slot=skeleton]")).toBeNull();
+      const text = f.query('[role="status"]')?.textContent ?? "";
+      expect(text).not.toContain("README");
+      return text;
+    };
+    const shown = (path: string) => {
+      const owner = f.query("[data-scope-owner]");
+      expect(owner?.getAttribute("data-project")).toBe(project.path);
+      expect(owner?.getAttribute("data-space")).toBe(path);
+      expect(f.query("[data-readme]")).not.toBeNull();
+    };
+    const pending = Promise.withResolvers<"ready">();
+    const unregister = registerActiveContentDeactivation(() => pending.promise);
+    liveWindow = true;
+    hostTabs = true;
+    try {
+      await getSpaceSnapshot().loadRootSpaces();
+      openScopeOwner({ kind: "space", spaceId: project.id });
+      await f.render();
+      expect(f.query("[data-slot=skeleton]")).not.toBeNull();
+      expect(f.query("[data-scope-owner]")).toBeNull();
+      await act(async () => pending.resolve("ready"));
+      unregister();
+      for (const locale of ["ru", "en"] as const) {
+        await setLocale(locale, { reload: false });
+        await f.render();
+        expect(unavailable()).toContain(m.scope_home_unavailable());
+        expect(unavailable()).toContain(
+          locale === "ru" ? "Все проекты" : "All projects",
+        );
+      }
+
+      await act(async () => {
+        expect(await getSpaceSnapshot().openRoot(project.id)).toBe("opened");
+      });
+      shown(project.path);
+      await act(async () => {
+        expect(await getSpaceSnapshot().openRoot(other.id)).toBe("otherWindow");
+      });
+      shown(project.path);
+
+      for (const locale of ["ru", "en"] as const) {
+        await setLocale(locale, { reload: false });
+        listed = { ...project, status: "missing" };
+        await act(async () => getSpaceSnapshot().refreshRootSpaces());
+        expect(unavailable()).toContain(m.home_project_missing());
+        listed = { ...project, status: "broken" };
+        await act(async () => getSpaceSnapshot().refreshRootSpaces());
+        expect(unavailable()).toContain(m.home_project_broken());
+        listed = { ...listed, projectRestriction: "unverified" };
+        await act(async () => getSpaceSnapshot().refreshRootSpaces());
+        expect(unavailable()).toContain(m.home_project_unverified());
+        listed = project;
+        await act(async () => getSpaceSnapshot().retryRootSpaces());
+        shown(project.path);
+      }
+      expect(openings).toEqual(["a", "b"]);
+      // The other window's ready catalogue entry is not a child of A.
+      await act(async () =>
+        openScopeOwner({ kind: "space", spaceId: other.id }),
+      );
+      expect(unavailable()).toContain(m.scope_home_reopen());
+      await act(async () =>
+        openScopeOwner({ kind: "space", spaceId: child.id }),
+      );
+      shown(child.path);
+      nested = { ...child, status: "missing" };
+      await act(async () => getSpaceSnapshot().loadSpaces(project.path));
+      expect(unavailable()).toContain(m.scope_home_clone_space());
+      nested = { ...child, status: "broken" };
+      await act(async () => getSpaceSnapshot().loadSpaces(project.path));
+      expect(unavailable()).toContain(m.scope_home_restore_folder());
+      nested = child;
+      await act(async () => getSpaceSnapshot().loadSpaces(project.path));
+      shown(child.path);
+    } finally {
+      unregister();
+      await setLocale(previousLocale, { reload: false });
+      await f.cleanup();
+      hostTabs = false;
+      liveWindow = false;
     }
   });
 

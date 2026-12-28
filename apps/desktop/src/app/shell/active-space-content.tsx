@@ -8,7 +8,7 @@ import {
   useActiveContentSelection,
   useCloseActiveContent,
 } from "@/features/artifact";
-import type { TreeNode } from "@/features/space";
+import type { SpaceInfo, TreeNode } from "@/features/space";
 import { SpaceConfigAlert, useSpace } from "@/features/space";
 import { EmptyProjectState } from "@/features/space/app-shell";
 import {
@@ -102,12 +102,6 @@ function ActiveOperationalSpaceContent() {
   const activeSpace = selectionSpaceId
     ? [...rootSpaces, ...spaces].find((space) => space.id === selectionSpaceId)
     : null;
-  const selectedScopeHome =
-    scopeOwnerRequest?.owner.kind === "space"
-      ? [...rootSpaces, ...spaces].find(
-          (space) => space.id === scopeOwnerRequest.owner.spaceId,
-        )
-      : null;
   const ownerTargetPath =
     scopeOwnerRequest?.owner.kind === "collection" ||
     scopeOwnerRequest?.owner.kind === "app-directory"
@@ -275,6 +269,14 @@ function ActiveOperationalSpaceContent() {
     );
 
   if (scopeOwnerRequest?.owner.kind === "space" || !selection) {
+    // The catalogue includes projects open in other windows. Never pair
+    // their README with this window's active project during a switch.
+    const isProject = selectionSpaceId === activeRootId;
+    const selectedScopeHome = scopeOwnerRequest
+      ? (isProject ? rootSpaces : spaces).find(
+          (space) => space.id === selectionSpaceId,
+        )
+      : undefined;
     if (selectedScopeHome?.status === "ready" && activeRootPath) {
       const spaceOwner = createRegisteredSpaceOwner({
         spaceId: selectedScopeHome.id,
@@ -312,12 +314,10 @@ function ActiveOperationalSpaceContent() {
         </div>
       );
     }
-    if (selectedScopeHome) {
+    if (transitionPending) return <ContentLoadingState />;
+    if (scopeOwnerRequest) {
       return (
-        <ScopeHomeFallback
-          name={selectedScopeHome.name}
-          icon={selectedScopeHome.icon}
-        />
+        <ScopeHomeUnavailable space={selectedScopeHome} isProject={isProject} />
       );
     }
     return (
@@ -370,15 +370,39 @@ function collectionOwnerPath(path: string) {
   return path.replaceAll("\\", "/").replace(/\/readme\.md$/i, "");
 }
 
-function ScopeHomeFallback({ name, icon }: { name: string; icon: string }) {
+function ScopeHomeUnavailable({
+  space,
+  isProject,
+}: {
+  space: SpaceInfo | undefined;
+  isProject: boolean;
+}) {
+  let title = m.scope_home_unavailable();
+  let description = m.scope_home_reopen();
+  if (space && space.status !== "ready") {
+    if (isProject) {
+      title =
+        space.projectRestriction === "unverified"
+          ? m.home_project_unverified()
+          : space.status === "missing"
+            ? m.home_project_missing()
+            : m.home_project_broken();
+    } else {
+      title = m.scope_home_missing_folder({ name: space.name });
+      description =
+        space.status === "missing"
+          ? m.scope_home_clone_space()
+          : m.scope_home_restore_folder();
+    }
+  }
   return (
-    <Empty className="h-full border-0">
+    <Empty className="h-full border-0" role="status">
       <EmptyHeader>
         <EmptyMedia variant="icon">
-          {icon ? <span>{icon}</span> : <FileText />}
+          {space?.icon ? <span>{space.icon}</span> : <FileText />}
         </EmptyMedia>
-        <EmptyTitle>{m.scope_home_empty_title({ name })}</EmptyTitle>
-        <EmptyDescription>{m.scope_home_empty_description()}</EmptyDescription>
+        <EmptyTitle>{title}</EmptyTitle>
+        <EmptyDescription>{description}</EmptyDescription>
       </EmptyHeader>
     </Empty>
   );
