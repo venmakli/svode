@@ -12,7 +12,7 @@ export function gitSaveErrorDescription(error: GitSaveError): string {
     commit: m.git_save_stage_commit,
   }[cause.stage]();
   const reason = {
-    command_failed: () => "",
+    command_failed: () => (cause.cause ? "" : m.git_save_cause_unknown()),
     command_unavailable: m.git_save_cause_command_unavailable,
     inventory_failed: m.git_save_cause_inventory_failed,
     invalid_path: m.git_save_cause_invalid_path,

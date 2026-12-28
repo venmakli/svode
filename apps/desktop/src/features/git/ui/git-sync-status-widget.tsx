@@ -125,6 +125,14 @@ export function GitSyncStatusWidget({
   const busy = sync.syncing || sync.parent.busy || publish.running;
   const pendingParent = isParentPointerPending(sync.parent.publication);
   const stop = sync.stop;
+  const syncedMessage =
+    stop?.kind === "commit"
+      ? m.git_sync_dialog_commits_synced
+      : m.git_sync_dialog_synced;
+  const noSyncDateMessage =
+    stop?.kind === "commit"
+      ? m.git_sync_dialog_commits_no_date
+      : m.git_sync_dialog_never_synced;
   const error = sync.syncError ?? sync.remoteError;
   // An unfinished Git operation or the Spaces that stop publication explain
   // why sync cannot finish; they take focus.
@@ -282,8 +290,8 @@ export function GitSyncStatusWidget({
             <DialogTitle>{m.git_sync_modal_title()}</DialogTitle>
             <DialogDescription className="break-words" data-git-last-synced>
               {sync.lastSynced == null
-                ? m.git_sync_dialog_never_synced({ branch: sync.branch })
-                : m.git_sync_dialog_synced({
+                ? noSyncDateMessage({ branch: sync.branch })
+                : syncedMessage({
                     branch: sync.branch,
                     ago: relativeTime(
                       new Date(

@@ -619,7 +619,13 @@ if (process.env.SVODE_SYNC_STOP_DOM !== "1") {
       await dom.dispose();
     }
   });
-  test("a refused automatic commit stops with its cause until the next version", async () => {
+
+  for (const locale of ["ru", "en"] as const) {
+    test(`a refused automatic commit survives commit sync until this repository creates a version (${locale})`, () =>
+      checkRefusedCommit(locale));
+  }
+
+  async function checkRefusedCommit(locale: "ru" | "en") {
     const dom = await createTestDom();
     mockGit();
     preflight = null;
@@ -640,7 +646,13 @@ if (process.env.SVODE_SYNC_STOP_DOM !== "1") {
     const { recordAutoVersionOutcome } =
       await import("../api/git-auto-version-actions");
     const m = await import("@/paraglide/messages.js");
+    const { getLocale, setLocale } = await import("@/paraglide/runtime.js");
+    const { relativeTime } = await import("@/shared/lib/relative-time");
+    const { recordGitOperationOutcome } =
+      await import("../api/git-operation-events");
+    const previousLocale = getLocale();
     try {
+      await setLocale(locale, { reload: false });
       recordAutoVersionOutcome({ repository: path, error: refusal });
       expect(useGitStore.getState().syncStop[path]?.kind).toBe("commit");
 
@@ -665,17 +677,25 @@ if (process.env.SVODE_SYNC_STOP_DOM !== "1") {
         control.click();
       });
       await settle();
-      const dialog = dom.document.querySelector<HTMLElement>("[role=dialog]")!;
+      const dialog =
+        dom.document.querySelector<HTMLElement>("[role=dialog]")!;
       const slot = dialog.querySelector<HTMLElement>(
         "[data-git-sync-stop=commit]",
       )!;
       for (const text of [
         m.git_sync_stop_commit_title(),
         m.git_failure_cause_hook(),
+        m.git_save_cause_count({ count: "1" }),
+        refusal.pathSample,
         m.git_sync_stop_commit_hint(),
       ])
         expect(slot.textContent?.includes(text)).toBe(true);
       expect(slot.querySelector("button")).toBe(null);
+      const timestamp = () =>
+        dialog.querySelector("[data-git-last-synced]")?.textContent;
+      expect(timestamp()).toBe(
+        m.git_sync_dialog_commits_no_date({ branch: "main" }),
+      );
       // Sync still runs and does not end the stop: only the next automatic
       // version does.
       expect(
@@ -684,11 +704,47 @@ if (process.env.SVODE_SYNC_STOP_DOM !== "1") {
         ),
       ).toBe(true);
       syncReport = { type: "success", publishedHead: "abc" };
-      expect((await syncSpace(path)).type).toBe("Success");
-      expect(useGitStore.getState().syncStop[path]?.kind).toBe("commit");
+      const syncedAt = Date.now() - 5 * 60_000;
+      const ago = relativeTime(new Date(syncedAt).toISOString(), locale);
+      await act(async () => {
+        expect((await syncSpace(path)).type).toBe("Success");
+        recordGitOperationOutcome({
+          repository: path,
+          active: false,
+          report: { type: "success", publishedHead: "abc" },
+          error: null,
+          syncedAt,
+        });
+        recordAutoVersionOutcome({
+          repository: "/project/other",
+          error: null,
+        });
+      });
+      expect(timestamp()).toBe(
+        m.git_sync_dialog_commits_synced({ branch: "main", ago }),
+      );
+      expect(dialog.textContent).toContain(m.git_failure_cause_hook());
+      expect(dialog.textContent).toContain(m.git_sync_stop_commit_hint());
 
-      recordAutoVersionOutcome({ repository: path, error: null });
+      await act(async () => {
+        recordAutoVersionOutcome({
+          repository: path,
+          error: { ...refusal, cause: "raw stderr" },
+        });
+      });
+      expect(dialog.textContent).toContain(m.git_save_cause_unknown());
+      expect(dialog.textContent).toContain(refusal.pathSample);
+      expect(dialog.textContent).not.toContain("raw stderr");
+
+      await act(async () => {
+        recordAutoVersionOutcome({ repository: path, error: null });
+      });
+      expect(dialog.querySelector("[data-git-sync-stop=commit]")).toBe(null);
+      expect(timestamp()).toBe(
+        m.git_sync_dialog_synced({ branch: "main", ago }),
+      );
       expect(path in useGitStore.getState().syncStop).toBe(false);
+      await dom.render(null);
       // An outcome without a stop leaves other stops alone.
       useGitStore.getState().setSyncStop(path, {
         kind: "conflict",
@@ -699,12 +755,13 @@ if (process.env.SVODE_SYNC_STOP_DOM !== "1") {
       recordAutoVersionOutcome({ repository: path, error: null });
       expect(useGitStore.getState().syncStop[path]?.kind).toBe("conflict");
     } finally {
-      useGitStore.getState().clear(path);
       await dom.render(null);
+      useGitStore.getState().clear(path);
+      await setLocale(previousLocale, { reload: false });
       clearNativeMocks();
       await dom.dispose();
     }
-  });
+  }
 
   test("a background conflict stops with its files and kinds until the next preflight", async () => {
     const dom = await createTestDom();

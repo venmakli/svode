@@ -76,7 +76,7 @@ export function GitSyncStopNotice({
           <PublicationStopDetails stop={stop} />
         ) : stop.kind === "commit" ? (
           <>
-            <div data-commit-stop-cause>
+            <div className="[overflow-wrap:anywhere]" data-commit-stop-cause>
               {gitSaveErrorDescription({ outcome: "failed", ...stop })}
             </div>
             <div>{m.git_sync_stop_commit_hint()}</div>
