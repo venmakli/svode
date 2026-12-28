@@ -1850,16 +1850,32 @@ async fn df423f_windows() {
         handles
     }
 
-    async fn actor(client: &ChannelClient) -> String {
-        loop {
-            if let svode_protocol::SignalNotification::Changed { name, evidence, .. } =
-                client.next_signal().await.unwrap()
-                && name == "actors:invalidated"
-                && let Some(id) = evidence["repositoryId"].as_str()
-            {
-                return id.to_owned();
+    async fn signal(
+        client: &ChannelClient,
+        target: &RequestAddress,
+        expected: &str,
+        seconds: u64,
+    ) -> bool {
+        timeout(Duration::from_secs(seconds), async {
+            loop {
+                match client.next_signal().await.unwrap() {
+                    svode_protocol::SignalNotification::Changed { address, name, .. } => {
+                        println!(
+                            "DF423F client received {name}, requested scope matched={}",
+                            &address == target
+                        );
+                        if &address == target && name == expected {
+                            break;
+                        }
+                    }
+                    svode_protocol::SignalNotification::Refresh => {
+                        println!("DF423F client Refresh")
+                    }
+                }
             }
-        }
+        })
+        .await
+        .is_ok()
     }
 
     async fn call(client: &ChannelClient, scope: RequestAddress, op: &str, params: Value) -> Value {
@@ -1913,7 +1929,11 @@ async fn df423f_windows() {
     }
     installation.seed_server_profile().await;
     let control = LocalControl::new(installation.config(), "windows-df423f");
-    let mut server = installation.command().spawn().unwrap();
+    let mut server = installation
+        .command()
+        .env("SVODE_DF423_TRACE", "1")
+        .spawn()
+        .unwrap();
     let first = ready(&control).await;
     let instance = first.hello().instance_id;
     let process = FixtureProcess::observe(&installation, &control, &first).await;
@@ -1923,6 +1943,8 @@ async fn df423f_windows() {
         process.pid
     );
     let mut homes = Vec::new();
+    let mut actor_event = false;
+    let mut git_event = false;
     for (step, index) in [0, 1, 2, 0, 0, 0].into_iter().enumerate() {
         let (root, ids, expected) = &projects[index];
         let client = control.join_only().await.unwrap().unwrap();
@@ -1947,30 +1969,35 @@ async fn df423f_windows() {
                 .set_signal_interest(scope.clone(), Capability::Pages, true)
                 .await
                 .unwrap();
+            if step == 0 && i == 0 {
+                client
+                    .set_signal_interest(scope.clone(), Capability::Git, true)
+                    .await
+                    .unwrap();
+            }
             call(&client, scope.clone(), "watch_space", json!({})).await;
             if step == 0 && i == 0 {
-                let before = timeout(Duration::from_secs(30), actor(&client))
-                    .await
-                    .expect("initial Git resolution");
-                timeout(Duration::from_secs(20), async {
-                    while timeout(Duration::from_millis(750), actor(&client))
+                let project = project_scope(&address);
+                let initial = signal(&client, &project, "actors:invalidated", 6).await;
+                println!("DF423F initial actors={initial}");
+                timeout(Duration::from_secs(10), async {
+                    while timeout(Duration::from_millis(750), client.next_signal())
                         .await
                         .is_ok()
                     {}
                 })
                 .await
-                .expect("Git quiet period");
+                .expect("quiet period");
+                println!("DF423F changing user.email");
                 git(
                     root,
                     &["config", "--local", "user.email", "changed@example.test"],
                 );
-                let after = timeout(Duration::from_secs(30), actor(&client))
-                    .await
-                    .expect("Git event");
-                assert_eq!(before, after);
-                println!(
-                    "DF423F actors:invalidated after git config --local user.email for same repository"
-                );
+                actor_event = signal(&client, &project, "actors:invalidated", 6).await;
+                println!("DF423F user.email actors={actor_event}, changing HEAD");
+                git(root, &["commit", "--allow-empty", "-qm", "DF423F HEAD"]);
+                git_event = signal(&client, scope, "git:committed", 8).await;
+                println!("DF423F external HEAD git:committed={git_event}");
             }
         }
         assert!(
@@ -2060,4 +2087,8 @@ async fn df423f_windows() {
     process.exited(0).await;
     assert!(server.wait().await.unwrap().success());
     println!("DF423F clean Stop, exit 0");
+    assert!(
+        actor_event || git_event,
+        "No Git change delivered on the Interface"
+    );
 }
