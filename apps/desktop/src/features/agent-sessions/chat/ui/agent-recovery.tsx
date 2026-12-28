@@ -60,9 +60,7 @@ export function AgentRecovery({
   let signIn = false;
   let retry = false;
   if (readiness.state === "failed") {
-    text = m.settings_agents_state_failed_to_start({
-      message: readiness.message,
-    });
+    text = readiness.message;
     retry = true;
   } else {
     const check = readiness.check;

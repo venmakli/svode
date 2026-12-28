@@ -2885,6 +2885,7 @@
   "sessions_chat_agents_loading": "Загружаем агентов…",
   "sessions_chat_agent_connecting": "Запускаем агента…",
   "sessions_chat_agent_open_settings": "Открыть настройки",
+  "sessions_chat_agent_prepare_failed": "Не удалось подготовить агента. Повторите попытку",
   "sessions_chat_agent_retry": "Повторить",
   "sessions_chat_agent_settings": "Настроить агентов…",
   "sessions_chat_agent_tabs": "Агенты",

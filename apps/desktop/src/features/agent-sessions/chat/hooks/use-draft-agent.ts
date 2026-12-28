@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
+import * as m from "@/paraglide/messages.js";
 import { getActiveCopySession, isRemoteCopyKey } from "@/platform/runtime/copy-address";
 import {useSessionExecution} from "../../hooks/session-execution-context";
 import {useSessionRuntime} from "../../hooks/use-session-runtime";
@@ -78,11 +79,15 @@ export function useDraftAgent(agent: string | null, cwd: string) {
       })
       .catch((error: unknown) => {
         if (!current || !sameCopy()) return;
+        const message = error instanceof Error ? error.message : error;
         setResult({
           key,
           value: {
             state: "failed",
-            message: error instanceof Error ? error.message : String(error),
+            message:
+              typeof message === "string" && message.trim() && !message.includes("[object Object]")
+                ? message
+                : m.sessions_chat_agent_prepare_failed(),
           },
           hold: NO_HOLD,
         });

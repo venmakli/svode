@@ -528,6 +528,83 @@ if (process.env.SVODE_SESSION_CONTROLS_DOM !== "1") {
     expect(calls.filter(({command})=>command==="agent_runtime_prompt")).toHaveLength(0);
   });
 
+  controlsTest("an unknown draft failure is safe and retry keeps the draft without sending", async () => {
+    const ready = holdAnswer;
+    holdAnswer = () => Promise.reject({
+      class: "operation",
+      evidence: { kind: "internal", message: "private diagnostic" },
+    });
+    writeComposerDraft(newSessionDraftKey("/project"), {
+      parts: [{ type: "text", text: "Keep my draft" }],
+    });
+    await mount(
+      <NewSessionDraft spacePath="/project" onStarted={() => {}} onOpenAgentSettings={() => {}} />,
+    );
+    expect(document.body.textContent).toContain(m.sessions_chat_agent_prepare_failed());
+    expect(document.body.textContent).not.toContain("[object Object]");
+    expect(document.body.textContent).not.toContain("private diagnostic");
+    expect(document.body.textContent).not.toContain(m.settings_agents_state_failed_to_start({ message: "" }));
+    expect(buttonByLabel(m.sessions_chat_send())?.hasAttribute("disabled")).toBe(true);
+    holdAnswer = ready;
+    await click(Array.from(document.querySelectorAll("button")).find(
+      (button) => button.textContent === m.sessions_chat_agent_retry(),
+    ));
+    expect(calls.filter(({ command }) => command === "agent_runtime_hold_draft")).toHaveLength(2);
+    expect(lastCall("agent_runtime_hold_draft")).toEqual({ agent: "codex", cwd: "/project" });
+    expect(document.body.textContent).not.toContain(m.sessions_chat_agent_prepare_failed());
+    expect(field().textContent).toContain("Keep my draft");
+    expect(buttonByLabel(m.sessions_chat_send())?.hasAttribute("disabled")).toBe(false);
+    expect(lastCall("agent_runtime_start_session")).toBeUndefined();
+    expect(lastCall("agent_runtime_prompt")).toBeUndefined();
+    expect(lastCall("send_chat_attachments")).toBeUndefined();
+  });
+
+  controlsTest("draft readiness keeps platform and agent messages, falling back for empty errors in Russian", async () => {
+    const draft = <NewSessionDraft spacePath="/project" onStarted={() => {}} onOpenAgentSettings={() => {}} />;
+    holdAnswer = () => Promise.reject({ class: "runtime_unavailable" });
+    await mount(draft);
+    expect(document.body.textContent).toContain(m.runtime_error_connection_unavailable());
+    expect(document.body.textContent).not.toContain(m.settings_agents_state_failed_to_start({ message: "" }));
+    await unmountAll();
+    holdAnswer = () => ({ hold: null, check: { state: "failed_to_start", message: "Adapter stopped" }, session: null });
+    await mount(draft);
+    expect(document.body.textContent).toContain(m.settings_agents_state_failed_to_start({ message: "Adapter stopped" }));
+    await unmountAll();
+    setLocale("ru", { reload: false });
+    try {
+      holdAnswer = () => Promise.reject(new Error("  "));
+      await mount(draft);
+      expect(document.body.textContent).toContain("Не удалось подготовить агента. Повторите попытку");
+      expect(document.body.textContent).not.toContain(m.settings_agents_state_failed_to_start({ message: "" }));
+    } finally {
+      setLocale("en", { reload: false });
+    }
+  });
+
+  controlsTest("a late rejection cannot replace a new project's readiness after reconnect", async () => {
+    const pending = Promise.withResolvers<unknown>();
+    const ready = holdAnswer;
+    holdAnswer = () => pending.promise;
+    const draft = () => <NewSessionDraft spacePath={spaceState.activeRootPath} onStarted={() => {}} onOpenAgentSettings={() => {}} />;
+    const root = await mount(draft());
+    expect(lastCall("agent_runtime_hold_draft")?.cwd).toBe("/project");
+    Object.assign(spaceState, { activeRootPath: "/other", activeRootId: "other" });
+    setActiveCopySession(903);
+    Object.assign(runtime, { available: false, connected: false, pending: true, phase: "reconnecting" });
+    await show(root, draft());
+    expect(document.body.textContent).toContain(m.runtime_connection_reconnecting());
+    expect(calls.filter(({ command }) => command === "agent_runtime_hold_draft")).toHaveLength(1);
+    holdAnswer = ready;
+    Object.assign(runtime, localRuntime, { epoch: 1 });
+    await show(root, draft());
+    expect(lastCall("agent_runtime_hold_draft")?.cwd).toBe("/other");
+    await act(async () => pending.reject(new Error("Previous project")));
+    await settle();
+    expect(document.body.textContent).not.toContain("Previous project");
+    expect(document.body.textContent).not.toContain(m.sessions_chat_agent_prepare_failed());
+    expect(document.body.textContent).not.toContain(m.sessions_chat_agent_retry());
+  });
+
   controlsTest("remote root draft refreshes readiness on reconnect, with capability denial authoritative", async () => {
     const project = 'svode-remote:["machine-a","project"]';
     setActiveCopySession(904);

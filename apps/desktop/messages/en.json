@@ -2879,6 +2879,7 @@
   "sessions_chat_agents_loading": "Loading agents…",
   "sessions_chat_agent_connecting": "Starting the agent…",
   "sessions_chat_agent_open_settings": "Open settings",
+  "sessions_chat_agent_prepare_failed": "Could not prepare the agent. Try again.",
   "sessions_chat_agent_retry": "Retry",
   "sessions_chat_agent_settings": "Configure agents…",
   "sessions_chat_agent_tabs": "Agents",
