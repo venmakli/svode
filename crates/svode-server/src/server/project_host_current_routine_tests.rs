@@ -6788,9 +6788,10 @@ async fn actual_protected_serve_local_routine_detach_rejoin_and_idle_stop() {
         let live = status(&client).await.unwrap();
         assert_eq!(live.instance_id, instance);
         assert_eq!(live.work.len(), 1);
-        let connect_interface = async || {
-            let io = local::connect(&config).await.unwrap();
-            ChannelClient::connect(io, hello()).await
+        let connect_interface = async || -> crate::server::Result<ChannelClient> {
+            // A rejected socket can close before the client reads peer credentials.
+            let io = local::connect(&config).await?;
+            Ok(ChannelClient::connect(io, hello()).await?)
         };
         // Failure on either new endpoint must leave the admitted clients
         // and their one live Work on the same protected owner.
