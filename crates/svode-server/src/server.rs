@@ -744,6 +744,41 @@ fn claim(listener: &LocalListener, paths: Vec<PathBuf>) -> Result<Vec<(PathBuf, 
         .collect()
 }
 
+#[cfg(unix)]
+const ACCEPT_RETRY: Duration = Duration::from_millis(250);
+
+#[derive(Default)]
+struct LocalAccept {
+    retry_at: Option<tokio::time::Instant>,
+}
+
+impl LocalAccept {
+    async fn next<T>(
+        &mut self,
+        accept: impl Future<Output = std::result::Result<T, LocalError>>,
+    ) -> std::result::Result<Option<T>, LocalError> {
+        // Other select branches cancel this future. Keep the deadline on
+        // the affected listener until it actually expires.
+        if let Some(deadline) = self.retry_at {
+            tokio::time::sleep_until(deadline).await;
+            self.retry_at = None;
+        }
+        let result = accept.await;
+        #[cfg(all(unix, test))]
+        let result = result.and_then(startup_tests::accept_result);
+        match result {
+            Ok(peer) => Ok(Some(peer)),
+            Err(LocalError::WrongPeer) => Ok(None),
+            #[cfg(unix)]
+            Err(LocalError::Io(error)) if error.raw_os_error() == Some(libc::EMFILE) => {
+                self.retry_at = Some(tokio::time::Instant::now() + ACCEPT_RETRY);
+                Ok(None)
+            }
+            Err(error) => Err(error),
+        }
+    }
+}
+
 async fn serve(
     listener: Box<LocalListener>,
     runtime: Arc<RuntimeHost>,
@@ -976,6 +1011,8 @@ async fn serve(
             server.indicator_requests(),
         ));
     }
+    let mut interface_accept = LocalAccept::default();
+    let mut agent_accept = LocalAccept::default();
     let idle = tokio::time::sleep(IDLE_GRACE);
     tokio::pin!(idle);
     let mut result: Result<()> = loop {
@@ -1032,10 +1069,10 @@ async fn serve(
                     idle.as_mut().reset(tokio::time::Instant::now() + IDLE_GRACE);
                 }
             },
-            accepted = listener.accept(), if clients.len() < MAX_CLIENTS => {
+            accepted = interface_accept.next(listener.accept()), if clients.len() < MAX_CLIENTS => {
                 let (io, caller) = match accepted {
-                    Ok(accepted) => accepted,
-                    Err(svode_runtime::local::LocalError::WrongPeer) => continue,
+                    Ok(Some(accepted)) => accepted,
+                    Ok(None) => continue,
                     Err(error) => break Err(error.into()),
                 };
                 let placement = placement.clone();
@@ -1096,14 +1133,14 @@ async fn serve(
                     }
                 });
             }
-            accepted = async {
+            accepted = agent_accept.next(async {
                 agent_listener.as_mut().expect("enabled Agent listener").accept().await
-            }, if serve_agent && clients.len() < MAX_CLIENTS => {
+            }), if serve_agent && clients.len() < MAX_CLIENTS => {
                 #[cfg(any(target_os = "macos", target_os = "linux", windows))]
                 {
                     let accepted = match accepted {
-                        Ok(accepted) => accepted,
-                        Err(LocalError::WrongPeer) => continue,
+                        Ok(Some(accepted)) => accepted,
+                        Ok(None) => continue,
                         Err(error) => break Err(error.into()),
                     };
                     let placement = placement.clone();

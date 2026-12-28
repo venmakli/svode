@@ -236,3 +236,68 @@ async fn passive_observation_never_restarts_the_real_idle_clock() {
         drop((active, stalled));
     }
 }
+
+// Replace one native acceptance, never the existing channels or their
+// commands. The real server and its clients run in the same joined task.
+tokio::task_local! {
+    pub(super) static FAIL_ACCEPT: std::cell::Cell<bool>;
+}
+
+pub(super) fn accept_result<T>(peer: T) -> std::result::Result<T, LocalError> {
+    if FAIL_ACCEPT
+        .try_with(|fail| fail.replace(false))
+        .unwrap_or(false)
+    {
+        return Err(io::Error::from_raw_os_error(libc::EMFILE).into());
+    }
+    Ok(peer)
+}
+
+pub(super) async fn fail_next_accept<T, E>(
+    connect: impl Future<Output = std::result::Result<T, E>>,
+) {
+    FAIL_ACCEPT.with(|fail| fail.set(true));
+    assert!(connect.await.is_err());
+    FAIL_ACCEPT.with(|fail| assert!(!fail.get(), "the connection must reach accept"));
+}
+
+#[tokio::test(start_paused = true)]
+async fn accept_retries_only_emfile_and_keeps_each_deadline_across_cancellation() {
+    use tokio::time::{Instant, advance};
+
+    let failure = |code| {
+        std::future::ready(Err::<(), _>(LocalError::Io(io::Error::from_raw_os_error(
+            code,
+        ))))
+    };
+    let mut entry = LocalAccept::default();
+    for _ in 0..2 {
+        let start = Instant::now();
+        assert_eq!(entry.next(failure(libc::EMFILE)).await.unwrap(), None);
+        for _ in 0..4 {
+            tokio::select! {
+                biased;
+                _ = entry.next(std::future::ready(Ok(()))) => panic!("retried while paused"),
+                _ = std::future::ready(()) => {}
+            }
+            advance(ACCEPT_RETRY / 4).await;
+        }
+        assert_eq!(
+            entry.next(std::future::ready(Ok(()))).await.unwrap(),
+            Some(())
+        );
+        assert!(start.elapsed() < ACCEPT_RETRY * 2);
+    }
+    for code in [libc::EBADF, libc::ENFILE] {
+        assert!(
+            matches!(entry.next(failure(code)).await, Err(LocalError::Io(error)) if error.raw_os_error() == Some(code))
+        );
+    }
+    assert!(
+        entry
+            .next(std::future::ready(Err::<(), _>(LocalError::WrongPeer)))
+            .await
+            .unwrap()
+            .is_none()
+    );
+}

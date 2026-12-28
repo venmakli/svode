@@ -6676,6 +6676,7 @@ async fn actual_prepared_native_managed_mcp_stdio_and_refusal() {
     ignore = "requires a native Linux user scope and local socket"
 )]
 async fn actual_protected_serve_local_routine_detach_rejoin_and_idle_stop() {
+    use crate::server::startup_tests::{FAIL_ACCEPT, fail_next_accept};
     use svode_runtime::lifecycle::StopOutcome;
     use svode_runtime::local::control::{request_stop, status};
     use svode_runtime::routine_execution::Operation;
@@ -6742,17 +6743,18 @@ async fn actual_protected_serve_local_routine_detach_rejoin_and_idle_stop() {
         let io = local::connect(&config).await.unwrap();
         let client = ChannelClient::connect(io, hello()).await.unwrap();
         // Both projections are served by this exact protected owner.
-        let agent = svode_runtime::local::connect_agent_with_context(
-            &config,
-            svode_runtime::local::Placement::Standalone,
-            "common-protected-agent-fixture",
-            svode_protocol::AgentHelloContext {
-                project_path: Some(project.to_string_lossy().into_owned()),
-                ..Default::default()
-            },
-        )
-        .await
-        .unwrap();
+        let connect_agent = || {
+            svode_runtime::local::connect_agent_with_context(
+                &config,
+                svode_runtime::local::Placement::Standalone,
+                "common-protected-agent-fixture",
+                svode_protocol::AgentHelloContext {
+                    project_path: Some(project.to_string_lossy().into_owned()),
+                    ..Default::default()
+                },
+            )
+        };
+        let agent = connect_agent().await.unwrap();
         assert_eq!(agent.hello().instance_id, instance);
         assert_eq!(agent.hello().projection, svode_protocol::Projection::Agent);
         let tools = agent.agent_catalogue().await.unwrap();
@@ -6770,7 +6772,7 @@ async fn actual_protected_serve_local_routine_detach_rejoin_and_idle_stop() {
             .unwrap();
         assert!(!result["isError"].as_bool().unwrap_or(false), "{result:?}");
         assert!(result["structuredContent"].is_object());
-        agent.close().await.unwrap();
+
         let before = status(&client).await.unwrap();
         let key = client.operation_key();
         let operation = Operation::DispatchManual.name();
@@ -6786,6 +6788,21 @@ async fn actual_protected_serve_local_routine_detach_rejoin_and_idle_stop() {
         let live = status(&client).await.unwrap();
         assert_eq!(live.instance_id, instance);
         assert_eq!(live.work.len(), 1);
+        let connect_interface = async || {
+            let io = local::connect(&config).await.unwrap();
+            ChannelClient::connect(io, hello()).await
+        };
+        // Failure on either new endpoint must leave the admitted clients
+        // and their one live Work on the same protected owner.
+        fail_next_accept(connect_interface()).await;
+        fail_next_accept(connect_agent()).await;
+        assert_eq!(status(&client).await.unwrap().work, live.work);
+        assert!(!agent.agent_catalogue().await.unwrap().is_empty());
+        agent.close().await.unwrap();
+        let recovered = connect_agent().await.unwrap();
+        assert_eq!(recovered.hello().instance_id, instance);
+        assert!(!recovered.agent_catalogue().await.unwrap().is_empty());
+        recovered.close().await.unwrap();
         assert!(matches!(
             request_stop(&client, None).await.unwrap(),
             StopOutcome::NeedsConfirmation { .. }
@@ -6798,8 +6815,7 @@ async fn actual_protected_serve_local_routine_detach_rejoin_and_idle_stop() {
         ));
         client.close().await.unwrap();
 
-        let io = local::connect(&config).await.unwrap();
-        let second = ChannelClient::connect(io, hello()).await.unwrap();
+        let second = connect_interface().await.unwrap();
         let rejoined = status(&second).await.unwrap();
         assert_eq!(rejoined.instance_id, instance);
         assert_eq!(rejoined.work, live.work);
@@ -6868,17 +6884,35 @@ async fn actual_protected_serve_local_routine_detach_rejoin_and_idle_stop() {
         assert_eq!(dispatch(key).await, launched);
         wait_until_idle().await;
         assert_eq!(prompts(), 2);
+        // Keep both retry timers asleep while the existing client stops
+        // the owner. Drive native I/O without auto-advancing test time.
+        tokio::time::pause();
+        let driver = tokio::spawn(async {
+            let start = std::time::Instant::now();
+            while start.elapsed() < Duration::from_secs(5) {
+                tokio::task::yield_now().await;
+            }
+        });
+        let paused = tokio::time::Instant::now();
+        fail_next_accept(connect_interface()).await;
+        fail_next_accept(connect_agent()).await;
         assert!(matches!(
             request_stop(&second, None).await.unwrap(),
             StopOutcome::Stopping
         ));
+        assert_eq!(paused.elapsed(), Duration::ZERO);
+        driver.abort();
+        tokio::time::resume();
         // The acknowledged server Stop owns transport closure; no
         // second client close handshake is required after that receipt.
         drop(second);
     };
-    let (served, ()) = tokio::time::timeout(Duration::from_secs(30), async {
-        tokio::join!(serving, smoke)
-    })
+    let (served, ()) = tokio::time::timeout(
+        Duration::from_secs(30),
+        FAIL_ACCEPT.scope(std::cell::Cell::new(false), async {
+            tokio::join!(serving, smoke)
+        }),
+    )
     .await
     .unwrap();
     served.unwrap();
