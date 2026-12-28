@@ -108,6 +108,8 @@ type TerminalCloseConfirmation =
 interface AgentSessionContentProps {
   onForked?: (id: string) => void;
   target: AgentSessionTarget;
+  /** A closing peek stays mounted for its exit animation. */
+  open?: boolean;
   /** Focus the terminal once it is shown, as after starting a new session. */
   focusTerminal?: boolean;
   /** The opener asks for focus in the chat's composer, as a row of the sidebar. */
@@ -128,18 +130,22 @@ interface AgentSessionContentProps {
 export function AgentSessionContent({
   onForked,
   target,
+  open = true,
   focusTerminal,
   composerFocus = null,
   renderChrome,
   onOpenRoutine,
   onOpenAgentSettings,
 }: AgentSessionContentProps) {
-  const view = useAgentSessionView(target, { focusTerminal });
-  const routine = useSessionRoutine(view.session);
-  const panelTerminal = usePanelTerminal(view.ptyId);
   // Chosen once the session is known, then changed by the user or by a
   // terminal that starts while it is shown.
   const [chosen, setChosen] = useState<SessionInterface | null>(null);
+  const view = useAgentSessionView(target, {
+    focusTerminal,
+    chatOpen: open && chosen?.kind !== "terminal",
+  });
+  const routine = useSessionRoutine(view.session);
+  const panelTerminal = usePanelTerminal(view.ptyId);
   const atOpen = sessionInterfaceAtOpen(view.session, view.ptyId);
   if (chosen === null && atOpen !== null) setChosen(atOpen);
   // "Chat" from a live terminal shows the chat once the catalog no longer
@@ -339,6 +345,7 @@ export function AgentSessionContent({
             }
           >
             <SessionBody
+              key={view.routineAdmission}
               view={view}
               panelTerminal={panelTerminal}
               scope={scope}

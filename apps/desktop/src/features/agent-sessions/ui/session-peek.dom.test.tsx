@@ -145,7 +145,7 @@ if (process.env.SVODE_AGENT_SESSION_PEEK_DOM !== "1") {
     launch: Record<string, unknown>;
   }[] = [];
   let routineRefresh: ((payload: Record<string, unknown>) => unknown) | null = null;
-  const routineOwner = { machineId: "test-machine", participantId: "test-owner" };
+  let routineOwner = { machineId: "test-machine", participantId: "test-owner" };
   /** The installed external applications, and what they were asked to open. */
   const externalApps = [
     {
@@ -2092,6 +2092,115 @@ if (process.env.SVODE_AGENT_SESSION_PEEK_DOM !== "1") {
       }
     },
   );
+
+  peekTest("the open Routine keeps its answer across a catalogue gap and retries a refusal only on demand", async () => {
+    const key = { agent: "codex", namespace: "native", sessionId: "run" } as const;
+    const target = {
+      sessionId: "codex:run",
+      launchId: "launch-run",
+      routine: {
+        projectPath: "/project",
+        routineRunId: "run",
+        ownerPath: ".",
+        ownerKind: "registered_space" as const,
+        spaceId: "root",
+      },
+    };
+    const done = session({
+      id: target.sessionId,
+      owner: routineOwner,
+      runtime: { live: false, acpSession: key },
+      capabilities: { canResume: false, canOpenInChat: true },
+    });
+    const closed = { ...done, runtime: { live: false } };
+    listed = [{
+      ...done,
+      status: { state: "running", source: "svode_runtime", confidence: "exact" },
+    }];
+    const first = Promise.withResolvers<void>();
+    const reads: unknown[] = [];
+    routineRefresh = async (payload) => {
+      reads.push(payload.routineTarget);
+      if (reads.length === 1) await first.promise;
+      if (reads.length === 2) throw Error("Provider refused the read");
+      return { ...listResult([closed]), owner: routineOwner };
+    };
+    const before = readSnapshot(key, "acp", "running");
+    const after = readSnapshot(key, "acp", "none");
+    const answer = {
+      ...after,
+      seq: 1,
+      items: [...after.items, {
+        ...after.items[0], kind: "agent_message", id: "a1", summary: "Routine answer", media: [],
+      }],
+    };
+    let finish: (() => void) | undefined;
+    delegated = (_, publish) => {
+      publish(finish ? answer : before);
+      finish = () => publish(answer);
+    };
+    const previousOpening = openingOutcome;
+    const previousOwner = routineOwner;
+    openingOutcome = () => ({ outcome: "opened", session: key, liveness: "free" });
+    openings.length = 0;
+    commands.length = 0;
+    prompts.length = 0;
+    try {
+      await mountPeek("/project", target, false, true);
+      await act(async () => finish?.());
+      await listAgain([done]);
+      expect(reads).toEqual([]);
+      const answerNode = Array.from(document.querySelectorAll("p")).find(
+        (node) => node.textContent === "Routine answer",
+      );
+      expect(answerNode).toBeDefined();
+      await listAgain([]);
+      await listAgain([]);
+      expect(reads).toEqual([{
+        sessionId: target.sessionId,
+        launchId: target.launchId,
+        routineRunId: "run",
+        ownerPath: ".",
+        ownerKind: "registered_space",
+        spaceId: "root",
+      }]);
+      expect(answerNode?.isConnected).toBe(true);
+      expect(commands).not.toContain("agent_runtime_unsubscribe");
+      await act(async () => first.resolve());
+      await settle();
+      await listAgain([]);
+      expect(reads).toHaveLength(1);
+      expect(document.body.textContent).toContain("Routine answer");
+      expect(openings).toEqual(["read"]);
+
+      // A full list restores the row. A new gap may now be checked once.
+      await listAgain([closed]);
+      await listAgain([]);
+      await listAgain([]);
+      expect(reads).toHaveLength(2);
+      expect(document.body.textContent).toContain(m.sessions_chat_unavailable());
+      expect(document.body.textContent).not.toContain("Routine answer");
+      await click(buttonByText(m.sessions_source_retry()));
+      expect(reads).toHaveLength(3);
+      expect(document.body.textContent).toContain("Routine answer");
+      expect(openings).toEqual(["read", "read"]);
+      expect(prompts).toEqual([]);
+      expect(commands).not.toContain("agent_sessions_reenter");
+      expect(commands).not.toContain("routines_dispatch_manual");
+
+      // Even if the next participant has the same id, read their own chat.
+      routineOwner = { ...routineOwner, participantId: "next-owner" };
+      delegated = (_, publish) => publish(after);
+      await listAgain([{ ...closed, owner: routineOwner }]);
+      expect(document.body.textContent).not.toContain("Routine answer");
+      expect(document.body.textContent).toContain("Earlier");
+      expect(openings).toEqual(["read", "read", "read"]);
+    } finally {
+      routineOwner = previousOwner;
+      openingOutcome = previousOpening;
+      routineRefresh = null;
+    }
+  });
 
   peekTest("a settled Routine can retry its exact cold target before Sessions opens", async () => {
     const projectPath = "/p-routine-cold-target";

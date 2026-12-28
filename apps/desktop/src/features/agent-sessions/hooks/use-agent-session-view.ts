@@ -29,6 +29,8 @@ export interface AgentSessionView {
   checking: boolean;
   missing: boolean;
   unavailable: boolean;
+  /** Resets the chat if a different owner lists the same Routine session id. */
+  routineAdmission?: number;
   retryRoutineTarget?: () => void;
   /** The terminal shown for this session has ended while it was viewed. */
   terminalFinished: boolean;
@@ -58,13 +60,83 @@ export function useResolvedAgentSession(
   });
 }
 
+interface TargetCheck {
+  key: string;
+  target: AgentSessionTarget;
+  pending: boolean;
+  shown: AgentSession | null;
+  exact: boolean;
+}
+
+/** Only this open chat can keep its row while the catalogue checks a gap. */
+function useSessionTarget(
+  target: AgentSessionTarget,
+  projectPath: string | null,
+  listed: AgentSession | null,
+  runtime: ReturnType<typeof useSessionRuntime>,
+  chatOpen: boolean,
+) {
+  const loadTarget = useAgentSessionCatalog((state) => state.loadTarget);
+  const routine = Boolean(target.routine && target.launchId);
+  const admitted = !routine || (
+    chatOpen && target.routine?.projectPath === projectPath &&
+    runtime.available && !runtime.pending
+  );
+  const admission = useAgentSessionCatalog((state) => routine ? state.targetAdmission : undefined);
+  const exact = useAgentSessionCatalog((state) =>
+    Boolean(routine && listed && state.targetOnlyIds.has(listed.id)),
+  );
+  const [retry, setRetry] = useState(0);
+  const key = JSON.stringify([
+    projectPath, target.sessionId, target.launchId, target.routine, retry,
+    admission, admitted, routine ? runtime.epoch : null,
+  ]);
+  const initial: TargetCheck = { key, target, pending: admitted, shown: null, exact: false };
+  const [check, setCheck] = useState(initial);
+  const retain = routine && admitted && !listed?.linked && !listed?.sourceUnavailable;
+  // Capture the row before rendering children so the first omission cannot
+  // unmount the chat. Only another full listing arms the next automatic read.
+  if (check.key !== key) {
+    setCheck(initial);
+  } else if (listed && retain && (listed !== check.shown || exact !== check.exact)) {
+    setCheck({ ...check, shown: listed, exact });
+  } else if (!retain && check.shown) {
+    setCheck({ ...check, shown: null, exact: false });
+  } else if (!listed && check.shown && !check.exact && !check.pending) {
+    setCheck({ ...check, pending: true });
+  }
+
+  const { key: checkKey, target: request, pending } = check;
+  useEffect(() => {
+    if (!pending) return;
+    const opening = new AbortController();
+    void loadTarget(request, opening.signal).finally(() => {
+      if (opening.signal.aborted) return;
+      setCheck((current) => current.key === checkKey
+        ? { ...current, pending: false, shown: null }
+        : current);
+    });
+    return () => opening.abort();
+  }, [loadTarget, checkKey, request, pending]);
+
+  return {
+    session: listed ?? (retain && check.key === key ? check.shown : null),
+    pending,
+    routineAdmission: admission,
+    retryRoutineTarget: target.routine && target.routine.projectPath === projectPath
+      ? () => setRetry((current) => current + 1)
+      : undefined,
+  };
+}
+
 /**
  * One opened session over the project catalog. An explicit Routine link
  * may refresh its own provider catalogue; viewing does not re-enter a session.
  */
 export function useAgentSessionView(
   target: AgentSessionTarget,
-  { focusTerminal: focusOnOpen = false }: AgentSessionOpenOptions = {},
+  { focusTerminal: focusOnOpen = false, chatOpen = true }:
+    AgentSessionOpenOptions & { chatOpen?: boolean } = {},
 ): AgentSessionView {
   const projectPath = useAgentSessionCatalog((state) => state.projectPath);
   const catalog = useAgentSessionCatalog((state) => state.result);
@@ -79,7 +151,6 @@ export function useAgentSessionView(
   const reenteringSessionIds = useAgentSessionCatalog(
     (state) => state.reenteringSessionIds,
   );
-  const loadTarget = useAgentSessionCatalog((state) => state.loadTarget);
   const reenter = useAgentSessionCatalog((state) => state.reenter);
   const observeSession = useAgentSessionCatalog(
     (state) => state.observeSession,
@@ -89,36 +160,25 @@ export function useAgentSessionView(
   );
 
   const wrongRoutineProject = Boolean(target.routine && target.routine.projectPath !== projectPath);
-  const sessionId = wrongRoutineProject
+  const resolvedId = wrongRoutineProject
     ? target.sessionId
     : resolveAgentSessionId(target, sessions, pendingHandoffs);
-  const session = wrongRoutineProject
+  const row = wrongRoutineProject
     ? null
-    : (sessions.find((item) => item.id === sessionId) ?? null);
-  const runtime = useSessionRuntime(session?.linked);
+    : (sessions.find((item) => item.id === resolvedId) ?? null);
+  const runtime = useSessionRuntime(row?.linked);
+  const { session, pending, routineAdmission, retryRoutineTarget } = useSessionTarget(
+    target, projectPath, row, runtime, chatOpen,
+  );
+  const sessionId = session?.id ?? resolvedId;
   const reentryResult = wrongRoutineProject ? null : (reentryResults[sessionId] ?? null);
   const ptyId = runtime.available
     ? (session?.runtime?.ptyId ?? reentryResult?.ptyId ?? null)
     : null;
   const reentering = reenteringSessionIds.has(sessionId);
 
-  const { sessionId: targetSessionId, launchId: targetLaunchId, routine } = target;
-  const [retry, setRetry] = useState(0);
-  const targetKey = JSON.stringify([projectPath, targetSessionId, targetLaunchId, routine, retry]);
-  const [checkedKey, setCheckedKey] = useState<string | null>(null);
-  useEffect(() => {
-    const opening = new AbortController();
-    void loadTarget({
-      sessionId: targetSessionId,
-      launchId: targetLaunchId,
-      routine,
-    }, opening.signal).finally(() => {
-      if (!opening.signal.aborted) setCheckedKey(targetKey);
-    });
-    return () => opening.abort();
-  }, [loadTarget, targetKey, targetLaunchId, targetSessionId, routine]);
   const unresolved = !session && !ptyId;
-  const checking = unresolved && (checkedKey !== targetKey || runtime.pending);
+  const checking = unresolved && (pending || runtime.pending);
   const remoteAbsenceUnconfirmed =
     runtime.remote &&
     (!runtime.available ||
@@ -134,7 +194,7 @@ export function useAgentSessionView(
     Boolean(
       session?.sourceUnavailable || (session?.linked && !runtime.available),
     ) ||
-    (unresolved && !checking && (Boolean(routine) || remoteAbsenceUnconfirmed));
+    (unresolved && !checking && (Boolean(target.routine) || remoteAbsenceUnconfirmed));
 
   const listed = session !== null;
   useEffect(() => {
@@ -188,7 +248,8 @@ export function useAgentSessionView(
     checking,
     missing: unresolved && !checking && !unavailable,
     unavailable,
-    retryRoutineTarget: routine && !wrongRoutineProject ? () => setRetry((current) => current + 1) : undefined,
+    routineAdmission,
+    retryRoutineTarget,
     terminalFinished,
     focusTerminal,
     agentBusy: Boolean(session && isAgentTurnActive(session)),

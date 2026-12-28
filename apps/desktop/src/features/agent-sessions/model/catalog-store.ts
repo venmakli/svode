@@ -114,6 +114,10 @@ export interface AgentSessionCatalogLoadOptions {
 
 export interface AgentSessionCatalogState {
   projectPath: string | null;
+  /** Invalidates open targets even when another participant uses the same path. */
+  targetAdmission: number;
+  /** Rows proved by an exact read since the last full list. */
+  targetOnlyIds: ReadonlySet<string>;
   result: AgentSessionsListResult | null;
   /** Listed sessions, followed by pending sessions. */
   sessions: AgentSession[];
@@ -183,6 +187,8 @@ const EMPTY_SET: ReadonlySet<string> = new Set();
 function emptyCatalogData(projectPath: string | null): CatalogData {
   return {
     projectPath,
+    targetAdmission: 0,
+    targetOnlyIds: EMPTY_SET,
     result: null,
     sessions: [],
     loading: false,
@@ -555,13 +561,18 @@ export function createAgentSessionCatalogStore(
               pendingAtStart !== pendingRevision,
             );
           }
-          const { result, unlisted } = keepUnlistedTerminals(
-            get().result,
-            next,
+          const { result: previous, targetAdmission } = get();
+          const { result, unlisted } = keepUnlistedTerminals(previous, next);
+          const ownerChanged = previous && (
+            previous.owner?.machineId !== next.owner?.machineId ||
+            previous.owner?.participantId !== next.owner?.participantId ||
+            previous.terminalInstanceId !== next.terminalInstanceId
           );
           const handoff = handOffPendingTerminals(result.sessions, pending);
           update({
             ...handoff,
+            targetAdmission: ownerChanged ? targetAdmission + 1 : targetAdmission,
+            targetOnlyIds: EMPTY_SET,
             reentryResults: withoutMovedReentryTerminals(
               handoff.reentryResults ?? get().reentryResults,
               result.sessions,
@@ -624,6 +635,7 @@ export function createAgentSessionCatalogStore(
         const { observedSessionIds, fastRefreshDemand } = get();
         set({
           ...emptyCatalogData(projectPath),
+          targetAdmission: get().targetAdmission + 1,
           observedSessionIds,
           fastRefreshDemand,
         });
@@ -639,10 +651,12 @@ export function createAgentSessionCatalogStore(
       },
 
       loadTarget: async (target, signal) => {
-        const { projectPath } = get();
+        const { projectPath, targetAdmission } = get();
         if (!projectPath || (target.routine && target.routine.projectPath !== projectPath)) return;
         const token = generation;
-        const currentTarget = () => !signal?.aborted && isCurrentProject(token, projectPath);
+        const currentTarget = () =>
+          !signal?.aborted && isCurrentProject(token, projectPath) &&
+          (!target.routine || get().targetAdmission === targetAdmission);
         const listed = () => {
           const { sessions, pendingHandoffs } = get();
           const sessionId = resolveAgentSessionId(target, sessions, pendingHandoffs);
@@ -674,6 +688,7 @@ export function createAgentSessionCatalogStore(
               // cannot evict other rows or change a source's missing status.
               update({
                 result: { ...current, sessions: [...current.sessions, session] },
+                targetOnlyIds: withSetItem(get().targetOnlyIds, session.id, true),
               });
               return;
             }

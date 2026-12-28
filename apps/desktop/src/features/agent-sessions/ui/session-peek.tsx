@@ -151,6 +151,7 @@ export function AgentSessionPeek({
                 composerFocus={composerFocus}
                 key={agentSessionContentKey(shownTarget, openingKey)}
                 target={shownTarget}
+                open={open}
                 focusTerminal={focusTerminal}
                 onOpenRoutine={onOpenRoutine}
                 onOpenAgentSettings={onOpenAgentSettings}
