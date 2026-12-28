@@ -40,7 +40,7 @@ import {
   usePageTitleOutcomeEffect,
   useRetargetPage,
 } from "./use-page-navigation";
-import { handleError } from "../lib/errors";
+import { handleError, pageReadErrorMessage } from "../lib/errors";
 import { useReadmeWrites } from "./use-readme-writes";
 import { useOptionalPageSurfaceSession } from "./page-surface-context";
 import { usePageDetailRefresh } from "./use-page-detail-refresh";
@@ -272,10 +272,13 @@ export function PageDetailProvider({
       setStatus("ready");
     } catch (nextError) {
       if (sequence !== reloadSequenceRef.current) return;
-      if (target === "readme" && isReadmeMissingError(nextError, readmePath)) {
+      if (
+        target === "readme" &&
+        isReadmeMissingError(nextError, readmePath, spacePath)
+      ) {
         setStatus("missing");
       } else {
-        setError(String(nextError));
+        setError(pageReadErrorMessage(nextError));
         setStatus("error");
       }
     }
@@ -300,7 +303,8 @@ export function PageDetailProvider({
     try {
       nextPage = await readPage({ spacePath, path: readmePath });
     } catch (readError) {
-      if (!isReadmeMissingError(readError, readmePath)) throw readError;
+      if (!isReadmeMissingError(readError, readmePath, spacePath))
+        throw readError;
       try {
         nextPage = await createPage({
           spacePath,
@@ -702,7 +706,8 @@ export function PageDetailProvider({
     try {
       nextPage = await readPage({ spacePath, path: currentPath });
     } catch (readError) {
-      if (!isReadmeMissingError(readError, currentPath)) throw readError;
+      if (!isReadmeMissingError(readError, currentPath, spacePath))
+        throw readError;
       // A Page whose file is gone meanwhile keeps what it shows: discarding
       // drops the drafts and leaving goes on.
       if (target === "page") return;

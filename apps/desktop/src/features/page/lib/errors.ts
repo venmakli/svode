@@ -1,8 +1,29 @@
 import { toast } from "sonner";
 import * as m from "@/paraglide/messages.js";
+import { pageReadRefusal } from "@/platform/pages/read-error";
 import { RemoteRuntimeActionError } from "@/platform/runtime/client";
 import { takenNameMessage } from "./taken-name-error";
 import { PageCreationUnconfirmed } from "./creation-outcome";
+
+export function pageReadErrorMessage(error: unknown): string {
+  switch (pageReadRefusal(error)) {
+    case "denied":
+      return m.page_detail_read_denied();
+    case "busy":
+      return m.page_detail_read_busy();
+  }
+  const message = error instanceof Error ? error.message : error;
+  if (
+    typeof message !== "string" ||
+    !message.trim() ||
+    message.includes("[object Object]")
+  )
+    return m.page_detail_read_retry();
+  // Runtime errors with a cause already carry the localized explanation.
+  return error instanceof Error && error.cause === undefined
+    ? error.toString()
+    : message;
+}
 
 export function handleError(error: unknown) {
   if (error instanceof PageCreationUnconfirmed) return;

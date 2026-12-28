@@ -26,3 +26,48 @@ test("README owner state classifies only path-specific missing errors", () => {
     ),
   ).toBe(false);
 });
+
+test("only a missing file of this Space and owner can offer README creation", () => {
+  const missing = (path: string) =>
+    isReadmeMissingError("File not found: " + path, "README.md", "/docs");
+  expect(missing("README.md")).toBe(true);
+  expect(missing("/docs/README.md")).toBe(true);
+  expect(missing("/docs/Other/README.md")).toBe(false);
+  expect(missing("Other/README.md")).toBe(false);
+  expect(missing("/docs/README.md.old")).toBe(false);
+  expect(missing("/other/README.md")).toBe(false);
+  expect(
+    isReadmeMissingError(
+      new Error("File not found: \\\\?\\C:\\Doc\\Sub\\README.md"),
+      "Sub/README.md",
+      "C:\\Doc",
+    ),
+  ).toBe(true);
+  expect(
+    isReadmeMissingError(
+      "File not found: C:\\Doc\\Sub\\Note.md",
+      "Sub/Note.md",
+    ),
+  ).toBe(true);
+  expect(
+    isReadmeMissingError(
+      "File not found: /server/Doc/README.md",
+      "README.md",
+      "svode-remote:project",
+    ),
+  ).toBe(true);
+  expect(
+    isReadmeMissingError(
+      "Runtime unavailable. File not found: README.md",
+      "README.md",
+      "/docs",
+    ),
+  ).toBe(false);
+  expect(
+    isReadmeMissingError(
+      { message: "File not found: README.md" },
+      "README.md",
+      "/docs",
+    ),
+  ).toBe(false);
+});

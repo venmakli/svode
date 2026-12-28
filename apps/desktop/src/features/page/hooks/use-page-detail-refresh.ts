@@ -107,7 +107,7 @@ export function usePageDetailRefresh(options: PageDetailRefreshOptions) {
       try {
         source = await optionsRef.current.readSource(path);
       } catch (error) {
-        if (!isReadmeMissingError(error, path)) throw error;
+        if (!isReadmeMissingError(error, path, spacePath)) throw error;
         if (!active || gone || read < appliedPageRead) return;
         if (confirmingGone) {
           appliedPageRead = read;

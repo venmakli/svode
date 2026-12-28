@@ -116,7 +116,7 @@ function PageArtifactContent({
   const rootReadmeMissing =
     detail.status === "error" &&
     pagePath.toLowerCase() === "readme.md" &&
-    isReadmeMissingError(detail.error, pagePath);
+    isReadmeMissingError(detail.error, pagePath, spacePath);
   useEffect(() => {
     if (rootReadmeMissing) openScopeOwner({ kind: "space", spaceId });
   }, [openScopeOwner, rootReadmeMissing, spaceId]);
