@@ -2,6 +2,8 @@ mod access;
 #[cfg(unix)]
 mod bridge;
 mod connection;
+#[cfg(target_os = "macos")]
+mod descriptor_limit;
 #[cfg(any(target_os = "macos", windows))]
 mod indicator;
 #[cfg(unix)]
@@ -493,6 +495,8 @@ async fn run_placement(
     }
     match local_start(runtime.clone(), replacing).await? {
         LocalStart::Serve(listener) => {
+            #[cfg(target_os = "macos")]
+            descriptor_limit::raise_for_owner();
             #[cfg(windows)]
             if permanent {
                 windows_service::receipt(config, "common owner elected and Interface bound");
