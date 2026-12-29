@@ -270,6 +270,21 @@ async fn explicit_start_reselects_the_same_waiting_image_after_owner_exit() {
     use svode_install::{
         DesktopRuntime, Ownership, ServingBundle, prepare_immutable_desktop_server,
     };
+    // A concurrent fork in another test can retain an installation lock
+    // between fork and exec. Isolate the entire sequence of lock assertions.
+    const CHILD: &str = "SVODE_TEST_RESELECT_IMAGE";
+    if std::env::var_os(CHILD).is_none() {
+        let status = Command::new(std::env::current_exe().unwrap())
+            .arg("--exact")
+            .arg(std::thread::current().name().unwrap())
+            .env(CHILD, "1")
+            .kill_on_drop(true)
+            .status()
+            .await
+            .unwrap();
+        assert!(status.success());
+        return;
+    }
     let temp = tempfile::Builder::new()
         .prefix("sv-w-")
         .tempdir_in("/tmp")
