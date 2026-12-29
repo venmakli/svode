@@ -106,6 +106,8 @@ function unresolvedSpawn(error: unknown) {
 }
 
 export interface AgentSessionCatalogLoadOptions {
+  /** A pending read started on the old connection cannot reconcile the new one. */
+  afterReconnect?: boolean;
   force?: boolean;
   /** Only an explicit Collection Refresh or unavailable-source Retry may
    * admit an unopened linked local project. Poll and automatic force reads
@@ -410,6 +412,7 @@ export function createAgentSessionCatalogStore(
 ): AgentSessionCatalogStore {
   let generation = 0;
   let requestId = 0;
+  let disconnectedRequest = 0;
   let listInFlight: {
     generation: number;
     requestId: number;
@@ -509,12 +512,20 @@ export function createAgentSessionCatalogStore(
     };
 
     const load = async ({
+      afterReconnect = false,
       force = false,
       activateLinked = false,
     }: AgentSessionCatalogLoadOptions = {}, terminalAttempt?: TerminalAttempt) => {
       const projectPath = get().projectPath;
       if (!projectPath) return;
       if (listInFlight?.generation === generation) {
+        if (afterReconnect) {
+          const token = generation;
+          disconnectedRequest = listInFlight.requestId;
+          await listInFlight.promise;
+          if (isCurrentProject(token, projectPath)) return load();
+          return;
+        }
         if (!terminalAttempt && (!activateLinked || listInFlight.activateLinked)) return listInFlight.promise;
         // A pending poll must not swallow an explicit retry, and the queued
         // request may not activate a different copy after retargeting.
@@ -534,12 +545,14 @@ export function createAgentSessionCatalogStore(
         error: null,
       });
 
+      const current = () =>
+        isCurrentProject(token, projectPath) && currentRequestId !== disconnectedRequest;
       const promise = (async () => {
         try {
           let next = force
             ? await api.refresh(projectPath, activateLinked, undefined, terminalAttempt)
             : await api.list(projectPath, terminalAttempt);
-          if (!isCurrentProject(token, projectPath)) return;
+          if (!current()) return;
           let pending = pendingFromList(
             next,
             get().pendingTerminals,
@@ -554,9 +567,9 @@ export function createAgentSessionCatalogStore(
               token,
             )
           ) {
-            if (!isCurrentProject(token, projectPath)) return;
+            if (!current()) return;
             next = await api.list(projectPath, terminalAttempt);
-            if (!isCurrentProject(token, projectPath)) return;
+            if (!current()) return;
             pending = pendingFromList(
               next,
               pending,
@@ -586,7 +599,7 @@ export function createAgentSessionCatalogStore(
             accessDenied: false,
           });
         } catch (error) {
-          if (!isCurrentProject(token, projectPath)) return;
+          if (!current()) return;
           update({
             error: api.errorMessage(error),
             accessDenied: get().accessDenied || savedProjectAccessDenied(error),

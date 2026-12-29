@@ -1,3 +1,5 @@
+import isEqual from "lodash/isEqual.js";
+import { coalesceRefresh } from "@/shared/lib/coalesce-refresh";
 import { createStore, type StoreApi } from "zustand/vanilla";
 import { savedProjectAccessDenied } from "@/platform/runtime/saved-project-error";
 import type { NavigationStateDto } from "../api/navigation";
@@ -62,7 +64,7 @@ export interface NavigationStoreState {
     scope?: string,
   ) => void;
   /** Reads the state again; Desktop resolves the targets against their sources. */
-  refresh: () => Promise<void>;
+  refresh: (reason?: "changed") => Promise<void>;
   pin: (item: NavigationItem) => Promise<void>;
   unpin: (key: NavigationKey) => Promise<void>;
   /**
@@ -116,6 +118,7 @@ export function createNavigationStore(
     async function run(
       operation: (projectPath: string) => Promise<NavigationStateDto>,
       keyIds: string[] = [],
+      valid: () => boolean = () => true,
     ) {
       const projectPath = get().projectPath;
       if (!projectPath) return;
@@ -140,13 +143,19 @@ export function createNavigationStore(
       try {
         if (!gate && pending) await Promise.all(pending.values());
         if (interestReady) await interestReady;
-        if (!current(token, projectPath)) return;
+        if (!current(token, projectPath) || !valid()) return;
         const state = await operation(projectPath);
-        if (current(token, projectPath) && request > applied) {
+        if (current(token, projectPath) && request > applied && valid()) {
           applied = request;
           set({
-            pinned: state.pinned,
-            kept: state.kept,
+            pinned:
+              saved && isEqual(get().pinned, state.pinned)
+                ? get().pinned
+                : state.pinned,
+            kept:
+              saved && isEqual(get().kept, state.kept)
+                ? get().kept
+                : state.kept,
             loaded: true,
             denied: false,
             failed: false,
@@ -159,7 +168,7 @@ export function createNavigationStore(
             applied = request;
             set({ denied: true, loaded: false, pinned: [], kept: [] });
             saved?.denied();
-          } else if (gate) void get().refresh();
+          } else if (gate) void get().refresh("changed");
         }
         throw error;
       } finally {
@@ -172,6 +181,15 @@ export function createNavigationStore(
         if (current(token, projectPath)) setPending(keyIds, false);
       }
     }
+
+    const reads = coalesceRefresh(async (valid) => {
+      try {
+        await run(api.read, [], valid);
+      } catch (error) {
+        console.error("Failed to read navigation state:", error);
+        if (valid()) set({ failed: true });
+      }
+    });
 
     function setPending(keyIds: string[], pending: boolean) {
       if (keyIds.length === 0) return;
@@ -208,6 +226,7 @@ export function createNavigationStore(
 
       setProject: (projectPath, ready, scope = saved?.scope) => {
         if (projectPath === get().projectPath && scope === get().scope) return;
+        reads.cancel();
         generation += 1;
         applied = requested;
         interestReady = ready;
@@ -235,18 +254,8 @@ export function createNavigationStore(
         void get().refresh();
       },
 
-      refresh: () => {
-        const token = generation;
-        return run(api.read).then(
-          () => {
-            if (token === generation) set({ failed: false });
-          },
-          (error: unknown) => {
-            console.error("Failed to read navigation state:", error);
-            if (token === generation) set({ failed: true });
-          },
-        );
-      },
+      refresh: (reason) =>
+        reason === "changed" ? reads.invalidate() : reads.refresh(),
 
       pin: (item) =>
         run(

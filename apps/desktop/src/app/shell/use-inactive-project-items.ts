@@ -1,8 +1,12 @@
+import isEqual from "lodash/isEqual.js";
+import { coalesceRefresh } from "@/shared/lib/coalesce-refresh";
+import { listenRuntimeSpaceRefresh } from "@/platform/runtime/signals";
 import {
   useCallback,
   useEffect,
   useLayoutEffect,
   useRef,
+  useMemo,
   useState,
 } from "react";
 import { toast } from "sonner";
@@ -82,8 +86,25 @@ export function useInactiveProjectItems(
     denied,
   );
   const spaces = useProjectSpaces(project.path, denied, prior?.spaces);
-  const { refresh: refreshSessions } = sessions;
-  const { refresh: refreshSpaces } = spaces;
+  const { refresh: refreshSessions, invalidate: invalidateSessions } = sessions;
+  const { refresh: refreshSpaces, invalidate: invalidateSpaces } = spaces;
+
+  // Navigation follows its own scoped signal. The two passive sources
+  // also need a post-reconnect read, even if a pre-break read is pending.
+  useEffect(() => {
+    let disposed = false;
+    const stop = listenRuntimeSpaceRefresh(project.path, () => {
+      if (disposed) return;
+      invalidateSessions?.();
+      invalidateSpaces();
+    }).catch((error: unknown) => {
+      if (!disposed) console.warn("Failed to listen for project refresh", error);
+    });
+    return () => {
+      disposed = true;
+      void stop.then((release) => release?.());
+    };
+  }, [project.path, invalidateSessions, invalidateSpaces]);
 
   const refresh = useCallback(() => {
     void navigation.getState().refresh();
@@ -152,28 +173,27 @@ function useProjectSpaces(
   initial: HomeProjectSnapshot["spaces"] = [],
 ) {
   const [list, setList] = useState(initial);
-  const request = useRef(0);
-  const refresh = useCallback(() => {
-    const current = ++request.current;
-    readProjectSpaces(projectPath).then(
-      (spaces) => {
-        if (current === request.current)
-          setList(spaces.map(({ id, path, name }) => ({ id, path, name })));
-      },
-      (error: unknown) => {
-        if (current !== request.current) return;
-        if (savedProjectAccessDenied(error)) denied();
-        else console.warn("list_spaces failed:", error);
-      },
-    );
-  }, [projectPath, denied]);
+  const reads = useMemo(
+    () =>
+      coalesceRefresh(async (current) => {
+        try {
+          const spaces = await readProjectSpaces(projectPath);
+          if (!current()) return;
+          const next = spaces.map(({ id, path, name }) => ({ id, path, name }));
+          setList((previous) => (isEqual(previous, next) ? previous : next));
+        } catch (error) {
+          if (!current()) return;
+          if (savedProjectAccessDenied(error)) denied();
+          else console.warn("list_spaces failed:", error);
+        }
+      }),
+    [projectPath, denied],
+  );
   useEffect(() => {
-    refresh();
-    return () => {
-      request.current += 1;
-    };
-  }, [refresh]);
-  return { list, refresh };
+    void reads.refresh();
+    return reads.cancel;
+  }, [reads]);
+  return { list, ...reads };
 }
 
 /** Runs `refresh` on a return to the foreground and periodically while visible. */

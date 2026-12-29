@@ -34,6 +34,31 @@ test("catalog coalesces concurrent full-list loads of one project", async () => 
   expect(store.getState().listedAt === null).toBe(false);
 });
 
+test("restored connection replaces an interrupted list once without activating linked copies", async () => {
+  const api = fakeCatalogApi();
+  const held = Promise.withResolvers<void>();
+  const calls: string[] = [];
+  api.list = async (project) => {
+    const id = calls.length === 0 ? "old" : "new";
+    calls.push(project);
+    await held.promise;
+    return listResult([listedSession({ id })]);
+  };
+  const store = createAgentSessionCatalogStore(api);
+  const seen = new Set<string>();
+  store.subscribe((state) => state.sessions.forEach((row) => seen.add(row.id)));
+  store.getState().setProject("/project");
+  const first = store.getState().load();
+  const restored = store.getState().load({ afterReconnect: true });
+  const duplicate = store.getState().load({ afterReconnect: true });
+  expect(calls).toEqual(["/project"]);
+  held.resolve();
+  await Promise.all([first, restored, duplicate]);
+  expect(calls).toEqual(["/project", "/project"]);
+  expect([...seen]).toEqual(["new"]);
+  expect(api.calls).toEqual([]);
+});
+
 const routineTarget = {
   sessionId: "codex:completed-routine",
   launchId: "launch-routine",

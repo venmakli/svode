@@ -96,6 +96,7 @@ if (process.env.SVODE_HOME_PROJECT_ITEMS_DOM !== "1") {
   });
   let data: Record<string, ProjectData> = {};
   let navigationHeld = Promise.resolve();
+  let spacesHeld = Promise.resolve();
   let partial = false;
   let denied = false;
   let sessionsDenied = false;
@@ -112,7 +113,8 @@ if (process.env.SVODE_HOME_PROJECT_ITEMS_DOM !== "1") {
     pinned: data[path].pinned,
     kept: data[path].kept,
   });
-  const { mockNativeIpc } = await import("@/platform/native/testing");
+  const { mockNativeIpc, emitNativeTestEvent } =
+    await import("@/platform/native/testing");
   mockNativeIpc(
     async (command, input) => {
       const args = (input ?? {}) as Record<string, unknown>;
@@ -196,6 +198,7 @@ if (process.env.SVODE_HOME_PROJECT_ITEMS_DOM !== "1") {
             cache: { mode: "current" },
           };
         case "list_spaces":
+          await spacesHeld;
           if (spacesError) throw spacesError;
           return [];
         default:
@@ -372,7 +375,7 @@ if (process.env.SVODE_HOME_PROJECT_ITEMS_DOM !== "1") {
     spacesError = undefined;
     guardHeld = Promise.resolve();
     admission = null;
-    navigationHeld = sessionsHeld = unkeepHeld = Promise.resolve();
+    navigationHeld = sessionsHeld = spacesHeld = unkeepHeld = Promise.resolve();
     failSessions = false;
     allow = true;
     selected = destination = undefined;
@@ -822,7 +825,7 @@ if (process.env.SVODE_HOME_PROJECT_ITEMS_DOM !== "1") {
     spacesError = undefined;
     guardHeld = Promise.resolve();
     admission = null;
-    navigationHeld = sessionsHeld = unkeepHeld = Promise.resolve();
+    navigationHeld = sessionsHeld = spacesHeld = unkeepHeld = Promise.resolve();
     const retry = [...document.querySelectorAll("button")].find(
       (button) => button.textContent === m.app_retry(),
     )!;
@@ -920,6 +923,135 @@ if (process.env.SVODE_HOME_PROJECT_ITEMS_DOM !== "1") {
     });
     await visit("a");
   }
+
+  function reads(id: string) {
+    const names = commands
+      .filter(
+        ([, args]) =>
+          (args.projectPath ?? args.spacePath) === `/projects/${id}`,
+      )
+      .map(([name]) => name);
+    return {
+      navigation: names.filter((name) => name === "navigation_read").length,
+      sessions: names.filter((name) => name === "agent_sessions_list_saved")
+        .length,
+      spaces: names.filter((name) => name === "list_spaces").length,
+      active: names.filter((name) => name === "agent_sessions_list").length,
+    };
+  }
+
+  test("active binding reads once and changing A or its role does not restart C", async () => {
+    await startHome();
+    expect(reads("a").navigation).toBe(1);
+    const initial = { navigation: 1, sessions: 1, spaces: 1, active: 0 };
+    expect(reads("c")).toEqual(initial);
+    data["/projects/a"].pinned = [page("changed.md")];
+    await act(() =>
+      emitNativeTestEvent("navigation:changed", { projectPath: "/projects/a" }),
+    );
+    expect(row("changed.md")).toBeDefined();
+    expect(reads("a").navigation).toBe(2);
+    await visit("b");
+    await visit("a");
+    expect(reads("c")).toEqual(initial);
+    expect(reads("a").navigation).toBe(4);
+  });
+
+  test("coincident retry, interval, visibility and focus share each pending read", async () => {
+    const id = "signals";
+    reset({ "/projects/signals": notes() });
+    const interval = window.setInterval;
+    const clear = window.clearInterval;
+    let tick: (() => void) | undefined;
+    window.setInterval = ((fn: TimerHandler, delay?: number) => {
+      if (delay === 15000 && typeof fn === "function") {
+        tick = () => fn();
+        return 432;
+      }
+      return Reflect.apply(interval, window, [fn, delay]);
+    }) as typeof interval;
+    window.clearInterval = (handle) => {
+      if (handle === 432) tick = undefined;
+      else Reflect.apply(clear, window, [handle]);
+    };
+    try {
+      failSessions = true;
+      await render(id);
+      failSessions = false;
+      commands.length = 0;
+      const pending = Promise.withResolvers<void>();
+      navigationHeld = sessionsHeld = spacesHeld = pending.promise;
+      const retry = [...document.querySelectorAll("button")].find(
+        (button) => button.textContent === m.app_retry(),
+      )!;
+      expect(tick).toBeDefined();
+      Object.defineProperty(document, "visibilityState", {
+        configurable: true,
+        value: "hidden",
+      });
+      try {
+        await act(async () => tick!());
+        expect(commands).toHaveLength(0);
+      } finally {
+        Reflect.deleteProperty(document, "visibilityState");
+      }
+      await act(async () => {
+        tick!();
+        retry.click();
+        document.dispatchEvent(new window.Event("visibilitychange"));
+        window.dispatchEvent(new window.Event("focus"));
+      });
+      expect(reads(id)).toEqual({
+        navigation: 1,
+        sessions: 1,
+        spaces: 1,
+        active: 0,
+      });
+      await act(async () => pending.resolve());
+      expect(rows()).toHaveLength(3);
+      expect(reads(id)).toEqual({
+        navigation: 1,
+        sessions: 1,
+        spaces: 1,
+        active: 0,
+      });
+      await act(async () => root.render(null));
+      expect(tick).toBeUndefined();
+    } finally {
+      window.setInterval = interval;
+      window.clearInterval = clear;
+    }
+  });
+
+  test("a change during a poll causes one fresh read, scoped to the addressed source", async () => {
+    await startHome();
+    commands.length = 0;
+    const held = Promise.withResolvers<void>();
+    navigationHeld = sessionsHeld = spacesHeld = held.promise;
+    await act(async () => window.dispatchEvent(new window.Event("focus")));
+    const path = "/projects/b";
+    data[path].pinned = [page("from-other-window.md")];
+    await act(async () => {
+      await emitNativeTestEvent("navigation:changed", { projectPath: path });
+      await emitNativeTestEvent("navigation:changed", { projectPath: path });
+      await emitNativeTestEvent("runtime:refresh", {
+        projectPath: "/projects/c",
+        spaces: [],
+      });
+    });
+    const initial = { navigation: 1, sessions: 1, spaces: 1, active: 0 };
+    expect(reads("b")).toEqual(initial);
+    expect(reads("c")).toEqual(initial);
+    await act(async () => held.resolve());
+    expect(reads("b")).toEqual({ ...initial, navigation: 2 });
+    expect(row("from-other-window.md")).toBeDefined();
+    expect(reads("c")).toEqual({
+      navigation: 2,
+      sessions: 2,
+      spaces: 2,
+      active: 0,
+    });
+  });
 
   test("switching roles inside Home and through a Space keeps pins, Now and an empty neighbour through both reply orders", async () => {
     await startHome();

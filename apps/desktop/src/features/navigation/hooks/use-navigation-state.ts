@@ -1,4 +1,10 @@
-import { useContext, useEffect, useLayoutEffect, useState } from "react";
+import {
+  useContext,
+  useEffect,
+  useLayoutEffect,
+  useRef,
+  useState,
+} from "react";
 import { useStore } from "zustand";
 import {
   forgetNavigationItems,
@@ -59,7 +65,7 @@ function useNavigationProject(
     let unlisten: (() => void) | undefined;
     const ready = listenNavigationChanged(projectPath, () => {
       if (!disposed && document.visibilityState === "visible") {
-        void store.getState().refresh();
+        void store.getState().refresh("changed");
       }
     }).then(
       (stop) => {
@@ -93,9 +99,20 @@ export function useNavigationStateLifecycle(
 ) {
   useNavigationProject(navigationStore, projectPath, scope);
 
+  // Binding the project already starts its first read after interest is ready.
+  const previous = useRef({ projectPath, scope, spacesKey });
   useEffect(() => {
-    if (projectPath) void navigationStore.getState().refresh();
-  }, [projectPath, spacesKey]);
+    const before = previous.current;
+    previous.current = { projectPath, scope, spacesKey };
+    if (
+      projectPath &&
+      before.projectPath === projectPath &&
+      before.scope === scope &&
+      before.spacesKey !== spacesKey
+    ) {
+      void navigationStore.getState().refresh("changed");
+    }
+  }, [projectPath, scope, spacesKey]);
 
   useEffect(() => {
     if (!projectPath) return;
@@ -105,7 +122,7 @@ export function useNavigationStateLifecycle(
       if (disposed) return;
       clearTimeout(timer);
       timer = setTimeout(() => {
-        void navigationStore.getState().refresh();
+        void navigationStore.getState().refresh("changed");
       }, SOURCE_CHANGE_DEBOUNCE_MS);
     };
     const refreshNow = () => {

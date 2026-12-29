@@ -1,4 +1,6 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import isEqual from "lodash/isEqual.js";
+import { coalesceRefresh } from "@/shared/lib/coalesce-refresh";
+import { useEffect, useMemo, useRef, useState } from "react";
 import {
   useProjectCopies,
   groupForCopy,
@@ -30,6 +32,7 @@ export interface SavedProjectSessions {
   current: boolean;
   /** Reads the list again. */
   refresh: () => void;
+  invalidate?: () => void;
 }
 
 function linkedProject(
@@ -135,71 +138,75 @@ export function useSavedProjectSessions(
   const last = useRef({ projectPath, signature, sessions: previous });
 
   const failed = currentSnapshot?.failed ?? false;
-  const request = useRef(0);
-
-  const refresh = useCallback(() => {
-    const current = ++request.current;
-    const prior =
-      last.current.projectPath === projectPath &&
-      last.current.signature === signature
-        ? last.current.sessions
-        : undefined;
-    const read = async () => {
-      const base = listSavedAgentSessions(projectPath);
-      return linked
-        ? mergeLinkedCatalog(
-            base.catch((error: unknown) => {
-              if (savedProjectAccessDenied(error)) throw error;
-              return readOwnLinkedSnapshot(linked, projectPath);
-            }),
-            linked,
-            true,
-            false,
-            () => current === request.current,
-            undefined,
-            prior ? { sessions: prior } : null,
-          )
-        : base;
-    };
-    read().then(
-      (result) => {
-        if (current !== request.current) return;
-        const rows = savedRows(result, prior);
-        last.current = { projectPath, signature, sessions: rows };
-        setSnapshot({
-          projectPath,
-          signature,
-          sessions: rows,
-          failed: result.status === "partial",
-          current: result.status === "ok" && result.cache.mode === "current",
-        });
-      },
-      (error: unknown) => {
-        if (current !== request.current) return;
-        if (savedProjectAccessDenied(error)) onDenied?.();
-        console.warn("agent_sessions_list_saved failed:", error);
-        setSnapshot((previous) => ({
-          projectPath,
-          signature,
-          sessions:
-            previous?.projectPath === projectPath &&
-            previous.signature === signature
-              ? previous.sessions
-              : null,
-          failed: true,
-          current: false,
-        }));
-      },
-    );
+  const reads = useMemo(
+    () =>
+      coalesceRefresh(async (current) => {
+        const prior =
+          last.current.projectPath === projectPath &&
+          last.current.signature === signature
+            ? last.current.sessions
+            : undefined;
+        const read = async () => {
+          const base = listSavedAgentSessions(projectPath);
+          return linked
+            ? mergeLinkedCatalog(
+                base.catch((error: unknown) => {
+                  if (savedProjectAccessDenied(error)) throw error;
+                  return readOwnLinkedSnapshot(linked, projectPath);
+                }),
+                linked,
+                true,
+                false,
+                current,
+                undefined,
+                prior ? { sessions: prior } : null,
+              )
+            : base;
+        };
+        await read().then(
+          (result) => {
+            if (!current()) return;
+            const rows = savedRows(result, prior);
+            last.current = { projectPath, signature, sessions: rows };
+            const next = {
+              projectPath,
+              signature,
+              sessions: rows,
+              failed: result.status === "partial",
+              current:
+                result.status === "ok" && result.cache.mode === "current",
+            };
+            setSnapshot((previous) =>
+              isEqual(previous, next) ? previous : next,
+            );
+          },
+          (error: unknown) => {
+            if (!current()) return;
+            if (savedProjectAccessDenied(error)) onDenied?.();
+            console.warn("agent_sessions_list_saved failed:", error);
+            setSnapshot((previous) => ({
+              projectPath,
+              signature,
+              sessions:
+                previous?.projectPath === projectPath &&
+                previous.signature === signature
+                  ? previous.sessions
+                  : null,
+              failed: true,
+              current: false,
+            }));
+          },
+        );
+      }),
+    // The signature scopes the read to the exact linked sources and permissions.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [projectPath, signature, onDenied]);
+    [projectPath, signature, onDenied],
+  );
 
   useEffect(() => {
-    refresh();
-    return () => {
-      request.current += 1;
-    };
-  }, [refresh]);
+    void reads.refresh();
+    return reads.cancel;
+  }, [reads]);
 
   const active = useMemo(
     () => (sessions ? activeAgentSessions(sessions) : []),
@@ -209,7 +216,8 @@ export function useSavedProjectSessions(
     sessions,
     active,
     failed,
-    refresh,
+    refresh: reads.refresh,
+    invalidate: reads.invalidate,
     current: currentSnapshot?.current ?? false,
   };
 }

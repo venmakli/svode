@@ -1,4 +1,5 @@
 import {
+  memo,
   useCallback,
   useLayoutEffect,
   useRef,
@@ -76,11 +77,11 @@ export function HomeProjectItems({
     if (scope) rememberHomeProject(scope, null);
     setDeniedScope(scope);
   }, [scope]);
-  const activeRootId = useSpace((state) => state.activeRootId);
+  const active = useSpace((state) => state.activeRootId === project.id);
   if (availability !== "available" && availability !== "otherWindow") {
     return <MutedRow>{homeProjectUnavailableReason(availability)}</MutedRow>;
   }
-  if (project.id === activeRootId) {
+  if (active) {
     return (
       <ActiveProjectItems
         key={scope ?? project.id}
@@ -215,7 +216,7 @@ function ActiveProjectRows({
   );
 }
 
-function InactiveProjectItems({
+const InactiveProjectItems = memo(function InactiveProjectItems({
   denied,
   scope,
   project,
@@ -240,7 +241,7 @@ function InactiveProjectItems({
       />
     </NavigationStoreProvider>
   );
-}
+});
 
 function InactiveProjectRows({
   scope,

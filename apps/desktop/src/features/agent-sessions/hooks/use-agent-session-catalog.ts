@@ -253,7 +253,7 @@ export function useAgentSessionCatalogLifecycle(projectPath: string | null) {
         agentSessionCatalog.getState().projectPath === projectPath
       ) {
         navigation.reconnected();
-        void agentSessionCatalog.getState().load();
+        void agentSessionCatalog.getState().load({ afterReconnect: true });
       }
     })
       .then((stop) => {
