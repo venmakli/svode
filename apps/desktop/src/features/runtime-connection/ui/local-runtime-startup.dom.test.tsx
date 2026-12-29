@@ -31,7 +31,7 @@ for (const locale of ["en", "ru"] as const) {
       };
     });
     try {
-      const render = async (code: string) => {
+      const render = async (code: string, stage?: string) => {
         const failure = localHomeError({
           class: "operation",
           code: "LOCAL_HOME_CONNECTION_UNAVAILABLE",
@@ -39,7 +39,12 @@ for (const locale of ["en", "ru"] as const) {
             failure: {
               class: "operation",
               code,
-              evidence: { message: "test diagnostic" },
+              evidence: {
+                message: "test diagnostic",
+                stage,
+                elapsedMs: 1234,
+                exitCode: 9,
+              },
             },
           },
         })!;
@@ -56,6 +61,68 @@ for (const locale of ["en", "ru"] as const) {
         Array.from(dom.document.querySelectorAll("button")).find(
           (b) => b.textContent === label,
         );
+      for (const [code, heading, help] of [
+        [
+          "LOCAL_STARTUP_TIMEOUT",
+          m.local_startup_timeout(),
+          m.local_startup_timeout_help(),
+        ],
+        [
+          "LOCAL_STARTUP_EXITED",
+          m.local_startup_exited(),
+          m.local_startup_exited_help(),
+        ],
+        [
+          "LOCAL_STARTUP_DISCONNECTED",
+          m.local_startup_unknown(),
+          m.local_startup_unknown_help({ stage: m.local_startup_channel() }),
+        ],
+        [
+          "LOCAL_STARTUP_MANAGER_FAILED",
+          m.local_runtime_recovery(),
+          m.local_startup_manager_failed(),
+        ],
+        [
+          "LOCAL_STARTUP_REFUSED",
+          m.local_runtime_recovery(),
+          m.local_startup_refused(),
+        ],
+        [
+          "LOCAL_STARTUP_INSTALLATION",
+          m.local_runtime_recovery(),
+          m.local_startup_installation(),
+        ],
+        [
+          "LOCAL_STARTUP_OWNER_UNVERIFIED",
+          m.settings_providers_runtime_unavailable_title(),
+          m.local_startup_owner(),
+        ],
+        [
+          "LOCAL_STARTUP_UPDATE_HOST",
+          m.settings_providers_runtime_unavailable_title(),
+          m.local_startup_update_host(),
+        ],
+      ] as const) {
+        await render(code, "channel");
+        expect(dom.document.querySelector("h1")?.textContent).toBe(heading);
+        expect(dom.document.querySelector('[role="status"]')?.textContent).toBe(
+          help,
+        );
+        expect(dom.document.body.textContent).not.toContain("test diagnostic");
+        await act(async () => find(m.local_runtime_details())!.click());
+        expect(dom.document.body.textContent).not.toContain("test diagnostic");
+        expect(dom.document.querySelector("pre")?.textContent).toContain(
+          m.local_startup_elapsed({ ms: "1234" }),
+        );
+        expect(dom.document.querySelector("pre")?.textContent).toContain(
+          m.local_startup_exit_code({ code: "9" }),
+        );
+        expect(dom.document.querySelector("pre")?.textContent).toContain(code);
+        const before = retries;
+        await act(async () => find(m.app_retry())!.click());
+        expect(retries).toBe(before + 1);
+      }
+      retries = 0;
       for (const [code, heading, canRetry] of [
         ["LEGACY_MIGRATION_REQUIRED", m.local_runtime_migration(), false],
         ["FIRST_OPEN_INCOMPLETE", m.local_runtime_incomplete(), true],

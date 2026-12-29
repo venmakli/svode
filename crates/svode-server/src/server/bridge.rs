@@ -1,6 +1,8 @@
 use std::ffi::OsString;
 
 use svode_core::runtime::device;
+pub(super) use svode_runtime::local::control::startup::Stage;
+use svode_runtime::local::control::startup::{Cause, PREFIX, Signal};
 use svode_runtime::local::control::{BOOTSTRAP_TIMEOUT, DESKTOP_BOOTSTRAP_ENV};
 use svode_runtime::ssh_bridge::READY_LINE;
 use tokio::io::{self, AsyncReadExt, AsyncWriteExt};
@@ -23,14 +25,48 @@ pub(super) fn run(mut args: impl Iterator<Item = OsString>) -> Result<()> {
     result
 }
 
-async fn relay(join_only: bool) -> Result<()> {
-    // The spawning client enforces the outer limit, including exec and
-    // authentication. SSH and ordinary CLI callers retain their own policy.
-    let deadline = (std::env::var_os(DESKTOP_BOOTSTRAP_ENV).as_deref()
-        == Some(std::ffi::OsStr::new("1")))
-    .then(|| tokio::time::Instant::now() + BOOTSTRAP_TIMEOUT);
+pub(super) fn desktop() -> bool {
+    std::env::var_os(DESKTOP_BOOTSTRAP_ENV).as_deref() == Some(std::ffi::OsStr::new("1"))
+}
+
+// Desktop consumes only these small, bounded preamble lines. Never write
+// diagnostics after READY, when stdout belongs to the binary channel.
+fn report(signal: Signal) {
+    use std::io::Write;
+    let mut output = std::io::stdout().lock();
+    if output.write_all(PREFIX).is_ok() && serde_json::to_writer(&mut output, &signal).is_ok() {
+        let _ = output.write_all(b"\n");
+    }
+}
+
+pub(super) fn progress(stage: Stage) {
+    report(Signal::Progress(stage));
+}
+
+fn cause(error: &(dyn std::error::Error + 'static)) -> Cause {
+    if let Some(error) = error.downcast_ref::<svode_install::InstallError>() {
+        Cause::installation(error.code)
+    } else if let Some(error) = error.downcast_ref::<svode_runtime::channel::ChannelError>() {
+        Cause::channel(error)
+    } else if let Some(error) = error.downcast_ref::<svode_runtime::local::LocalError>() {
+        Cause::local(error)
+    } else if error.is::<tokio::time::error::Elapsed>() {
+        Cause::Timeout
+    } else {
+        Cause::BridgeRefused
+    }
+}
+
+pub(super) fn refused(error: &(dyn std::error::Error + 'static)) {
+    report(Signal::Failed(cause(error)));
+}
+
+async fn connect(
+    join_only: bool,
+    deadline: Option<tokio::time::Instant>,
+) -> Result<tokio::net::UnixStream> {
     let config = device::config_dir().ok_or("No Svode configuration directory is available")?;
-    let mut socket = match connect_existing(&config).await? {
+    let socket = match connect_existing(&config).await? {
         Some(socket) => socket,
         None if join_only => {
             return Err(super::JOIN_ONLY_STOPPED.into());
@@ -46,6 +82,18 @@ async fn relay(join_only: bool) -> Result<()> {
         }
     };
 
+    Ok(socket)
+}
+
+async fn relay(join_only: bool) -> Result<()> {
+    // SSH and ordinary CLI callers retain their own policy.
+    let deadline =
+        (!join_only && desktop()).then(|| tokio::time::Instant::now() + BOOTSTRAP_TIMEOUT);
+    let mut socket = connect(join_only, deadline).await.inspect_err(|error| {
+        if deadline.is_some() {
+            refused(error.as_ref());
+        }
+    })?;
     let mut input = io::stdin();
     let mut output = io::stdout();
     output.write_all(READY_LINE).await?;
@@ -68,4 +116,18 @@ async fn relay(join_only: bool) -> Result<()> {
         result = forward_output => result?,
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn desktop_bridge_refusal_never_transports_server_error_text() {
+        let error = svode_install::InstallError::new("INSTALL_IMAGE_CHANGED", "unsafe local path");
+        assert_eq!(cause(&error), Cause::SourceUnverified);
+        let raw = std::io::Error::other("private token or project data");
+        let line = serde_json::to_string(&Signal::Failed(cause(&raw))).unwrap();
+        assert_eq!(line, r#"{"Failed":"bridge_refused"}"#);
+    }
 }

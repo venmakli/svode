@@ -3,7 +3,7 @@
 use std::io;
 use std::time::Duration;
 
-use tokio::io::{AsyncBufRead, AsyncBufReadExt};
+use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncReadExt};
 
 // This line, including the LF terminator, stays identical across protocol generations.
 pub const READY_LINE: &[u8] = b"SVODE-RUNTIME-READY\n";
@@ -15,7 +15,7 @@ pub async fn wait_for_ready(
     reader: &mut (impl AsyncBufRead + Unpin),
     timeout: Duration,
 ) -> io::Result<()> {
-    tokio::time::timeout(timeout, read_preamble(reader))
+    tokio::time::timeout(timeout, read_preamble(reader, |_| Ok(())))
         .await
         .map_err(|_| {
             io::Error::new(
@@ -25,33 +25,25 @@ pub async fn wait_for_ready(
         })?
 }
 
-async fn read_preamble(reader: &mut (impl AsyncBufRead + Unpin)) -> io::Result<()> {
-    let mut bytes = 0;
-    let mut matched = Some(0);
-    while bytes < MAX_PREAMBLE_BYTES {
-        let available = reader.fill_buf().await?;
-        if available.is_empty() {
+pub(crate) async fn read_preamble(
+    reader: &mut (impl AsyncBufRead + Unpin),
+    mut observe: impl FnMut(&[u8]) -> io::Result<()>,
+) -> io::Result<()> {
+    let mut bounded = reader.take(MAX_PREAMBLE_BYTES as u64);
+    let mut line = Vec::new();
+    while bounded.limit() > 0 {
+        line.clear();
+        if bounded.read_until(b'\n', &mut line).await? == 0 {
             return Err(io::Error::new(
                 io::ErrorKind::UnexpectedEof,
                 "The runtime bridge ended before the ready marker",
             ));
         }
-        let available = &available[..available.len().min(MAX_PREAMBLE_BYTES - bytes)];
-        let end = available.iter().position(|byte| *byte == b'\n');
-        let count = end.map_or(available.len(), |end| end + 1);
-        let chunk = &available[..count];
-        bytes += count;
-        if let Some(offset) = matched {
-            matched = READY_LINE[offset..]
-                .starts_with(chunk)
-                .then_some(offset + count);
+        if line == READY_LINE {
+            return Ok(());
         }
-        reader.consume(count);
-        if end.is_some() {
-            if matched == Some(READY_LINE.len()) {
-                return Ok(());
-            }
-            matched = Some(0);
+        if line.ends_with(b"\n") {
+            observe(&line)?;
         }
     }
     Err(io::Error::new(

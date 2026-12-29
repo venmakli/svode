@@ -14,7 +14,7 @@ async fn launched_owner_can_finish_recovery_before_welcome_on_the_first_socket()
     // The elected owner binds before protected recovery starts accepting clients.
     // Keep its first socket open and hold Welcome past a passive join's budget.
     let connecting = async {
-        let client = join_after_launch(&config, START_TIMEOUT).await?;
+        let client = join_after_launch(&config, START_TIMEOUT, false).await?;
         verify_projects(&client, &host, &[]).await?;
         Ok::<_, Box<dyn std::error::Error>>(client)
     };
@@ -120,7 +120,7 @@ async fn passive_observation_never_restarts_the_real_idle_clock() {
         ));
         let client = tokio::select! {
             result = &mut server => panic!("unexpected early return: {result:?}"),
-            result = join_after_launch(&config, START_TIMEOUT) => result.unwrap(),
+            result = join_after_launch(&config, START_TIMEOUT, false) => result.unwrap(),
         };
         assert!(probe.claim_project(&project).is_err());
         let socket = config.join(".rt/o");

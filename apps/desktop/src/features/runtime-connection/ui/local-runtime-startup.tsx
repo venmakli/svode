@@ -41,6 +41,9 @@ export function LocalRuntimeStartup({
     first_open_incomplete: m.local_runtime_incomplete,
     downgrade_refused: m.local_runtime_downgrade,
     install_source_unverified: m.local_runtime_unverified,
+    startup_timeout: m.local_startup_timeout,
+    startup_exited: m.local_startup_exited,
+    startup_unknown: m.local_startup_unknown,
     recovery_failed: m.local_runtime_recovery,
     updating_restarting: automatic
       ? m.local_runtime_restarting

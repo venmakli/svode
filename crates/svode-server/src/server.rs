@@ -129,7 +129,11 @@ pub fn run(args: impl IntoIterator<Item = OsString>) -> Result<ExitCode> {
             if matches!(command, Some("status" | "update")) {
                 guard_installation_command()?;
             } else {
-                svode_install::guard_effective_account_ingress()?;
+                svode_install::guard_effective_account_ingress().inspect_err(|error| {
+                    if command == Some("stdio-bridge") && bridge::desktop() {
+                        bridge::refused(error);
+                    }
+                })?;
             }
             let mut restart = update::Restart::from_environment()?;
             if command == Some("stdio-bridge") {
@@ -548,17 +552,19 @@ async fn local_start(runtime: Arc<RuntimeHost>, replacing: bool) -> Result<Local
 }
 
 async fn join(config: &Path) -> Result<Option<ChannelClient>> {
-    join_with_welcome_timeout(config, CONNECT_TIMEOUT).await
+    join_with_welcome_timeout(config, CONNECT_TIMEOUT, || {}).await
 }
 
 async fn join_with_welcome_timeout(
     config: &Path,
     welcome_timeout: Duration,
+    connected: impl FnOnce(),
 ) -> Result<Option<ChannelClient>> {
     let Some(io) = connect_existing(config).await? else {
         return Ok(None);
     };
 
+    connected();
     match tokio::time::timeout(welcome_timeout, ChannelClient::connect(io, hello())).await? {
         Ok(client) => {
             #[cfg(windows)]
@@ -581,11 +587,22 @@ async fn join_with_welcome_timeout(
 }
 
 #[cfg(unix)]
-async fn join_after_launch(config: &Path, welcome_timeout: Duration) -> Result<ChannelClient> {
+async fn join_after_launch(
+    config: &Path,
+    welcome_timeout: Duration,
+    mut desktop: bool,
+) -> Result<ChannelClient> {
     // The manager confirms exec before protected recovery can answer Hello.
     // The caller bounds this loop and verification by the same deadline.
     loop {
-        if let Some(client) = join_with_welcome_timeout(config, welcome_timeout).await? {
+        if let Some(client) = join_with_welcome_timeout(config, welcome_timeout, || {
+            if desktop {
+                bridge::progress(bridge::Stage::Channel);
+                desktop = false;
+            }
+        })
+        .await?
+        {
             return Ok(client);
         }
         tokio::time::sleep(Duration::from_millis(30)).await;
@@ -652,6 +669,9 @@ async fn start(
         service::record_opening(&launch_lock, &runtime, &paths)?;
         return Ok((client, true));
     }
+    if desktop_deadline.is_some() {
+        bridge::progress(bridge::Stage::Manager);
+    }
     let deadline = launch::submit(
         desktop_deadline,
         launch::start(
@@ -661,17 +681,27 @@ async fn start(
         ),
     )
     .await?;
+    if desktop_deadline.is_some() {
+        bridge::progress(bridge::Stage::Submitted);
+    }
     let client = tokio::time::timeout_at(deadline, async {
         let client = join_after_launch(
             config,
             deadline.saturating_duration_since(tokio::time::Instant::now()),
+            desktop_deadline.is_some(),
         )
         .await?;
         verify_projects(&client, &runtime, &paths).await?;
         Ok::<_, Box<dyn std::error::Error>>(client)
     })
     .await
-    .map_err(|_| "The user runtime did not become ready. Check the service logs.")??;
+    .map_err(|error| -> Box<dyn std::error::Error> {
+        if desktop_deadline.is_some() {
+            error.into()
+        } else {
+            "The user runtime did not become ready. Check the service logs.".into()
+        }
+    })??;
     service::record_opening(&launch_lock, &runtime, &paths)?;
     Ok((client, true))
 }

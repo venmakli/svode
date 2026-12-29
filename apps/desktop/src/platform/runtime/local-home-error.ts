@@ -5,6 +5,9 @@ export type LocalFailure =
   | "first_open_incomplete"
   | "downgrade_refused"
   | "install_source_unverified"
+  | "startup_timeout"
+  | "startup_exited"
+  | "startup_unknown"
   | "recovery_failed"
   | "updating_restarting"
   | "update_waiting_incompatible"
@@ -17,6 +20,23 @@ export class LocalHomeConnectionError extends Error {
     readonly diagnostic?: string,
   ) {
     super(message);
+  }
+}
+
+function lastStartupStage(stage: unknown) {
+  switch (stage) {
+    case "launch":
+      return m.local_startup_launch();
+    case "manager":
+      return m.local_startup_manager();
+    case "submitted":
+      return m.local_startup_submitted();
+    case "channel":
+      return m.local_startup_channel();
+    case "authenticated":
+      return m.local_startup_authenticated();
+    default:
+      return m.local_startup_process();
   }
 }
 
@@ -40,17 +60,60 @@ export function localHomeError(
           class?: string;
           update_host?: boolean;
           code?: string;
-          evidence?: { message?: unknown } | null;
+          evidence?: {
+            message?: unknown;
+            stage?: unknown;
+            elapsedMs?: unknown;
+            exitCode?: unknown;
+          } | null;
         };
       };
     }
   ).evidence?.failure;
   if (failure?.class === "operation") {
-    const message = failure.evidence?.message;
-    const diagnostic = typeof message === "string" ? message : failure.code;
+    const { message, stage, elapsedMs, exitCode } = failure.evidence ?? {};
+    const diagnostic =
+      typeof elapsedMs === "number" && typeof stage === "string"
+        ? [
+            lastStartupStage(stage),
+            m.local_startup_elapsed({ ms: String(elapsedMs) }),
+            typeof exitCode === "number" &&
+              m.local_startup_exit_code({ code: String(exitCode) }),
+            failure.code,
+          ]
+            .filter(Boolean)
+            .join("\n")
+        : typeof message === "string"
+          ? message
+          : failure.code;
     const problem = (state: LocalFailure, text: string) =>
       new LocalHomeConnectionError(text, state, diagnostic);
     switch (failure.code) {
+      case "LOCAL_STARTUP_TIMEOUT":
+        return problem("startup_timeout", m.local_startup_timeout_help());
+      case "LOCAL_STARTUP_EXITED":
+        return problem("startup_exited", m.local_startup_exited_help());
+      case "LOCAL_STARTUP_DISCONNECTED":
+        return problem(
+          "startup_unknown",
+          m.local_startup_unknown_help({
+            stage: lastStartupStage(stage),
+          }),
+        );
+      case "LOCAL_STARTUP_LAUNCH_FAILED":
+        return problem("recovery_failed", m.local_startup_launch_failed());
+      case "LOCAL_STARTUP_MANAGER_FAILED":
+        return problem("recovery_failed", m.local_startup_manager_failed());
+      case "LOCAL_STARTUP_REFUSED":
+        return problem("recovery_failed", m.local_startup_refused());
+      case "LOCAL_STARTUP_OWNER_UNVERIFIED":
+        return problem("unavailable", m.local_startup_owner());
+      case "LOCAL_STARTUP_INSTALLATION":
+        return problem("recovery_failed", m.local_startup_installation());
+      case "LOCAL_STARTUP_UPDATE_HOST":
+        return problem("unavailable", m.local_startup_update_host());
+      case "LOCAL_STARTUP_UPDATE_CLIENT":
+        return problem("unavailable", m.runtime_connection_update_client());
       case "INSTALL_LEGACY_DESKTOP":
       case "LEGACY_MIGRATION_REQUIRED":
         return problem(

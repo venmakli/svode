@@ -721,7 +721,34 @@ impl LocalHostRoute {
 }
 
 pub(super) fn control_error(error: ControlError) -> RuntimeError {
+    use svode_runtime::local::control::startup::Cause;
     match error {
+        ControlError::Startup(failure) => RuntimeError::Operation {
+            code: match failure.cause {
+                Cause::Timeout => "LOCAL_STARTUP_TIMEOUT",
+                Cause::ProcessExited => "LOCAL_STARTUP_EXITED",
+                Cause::Disconnected => "LOCAL_STARTUP_DISCONNECTED",
+                Cause::LaunchFailed => "LOCAL_STARTUP_LAUNCH_FAILED",
+                Cause::ManagerFailed => "LOCAL_STARTUP_MANAGER_FAILED",
+                Cause::BridgeRefused => "LOCAL_STARTUP_REFUSED",
+                Cause::OwnerUnverified => "LOCAL_STARTUP_OWNER_UNVERIFIED",
+                Cause::Installation => "LOCAL_STARTUP_INSTALLATION",
+                Cause::SourceUnverified => "INSTALL_SOURCE_UNVERIFIED",
+                Cause::Downgrade => "INSTALL_DOWNGRADE",
+                Cause::Legacy => "LEGACY_MIGRATION_REQUIRED",
+                Cause::FirstOpen => "FIRST_OPEN_INCOMPLETE",
+                Cause::Updating => "UPDATING_RESTARTING",
+                Cause::UpdateHost => "LOCAL_STARTUP_UPDATE_HOST",
+                Cause::UpdateClient => "LOCAL_STARTUP_UPDATE_CLIENT",
+            }
+            .into(),
+            evidence: json!({
+                "message": failure.to_string(),
+                "stage": failure.stage,
+                "elapsedMs": failure.elapsed_ms,
+                "exitCode": failure.exit_code,
+            }),
+        },
         ControlError::Channel(error) => external_channel_open_error(error),
         ControlError::UnknownOwner | ControlError::MachineChanged | ControlError::Identity(_) => {
             RuntimeError::AddressDenied
@@ -791,6 +818,38 @@ mod local_startup_tests {
         let failure = routes.local_start_failure.lock().unwrap().clone().unwrap();
         assert!(matches!(failure, RuntimeError::Operation { code, evidence }
             if code == "RECOVERY_FAILED" && evidence["message"].as_str().unwrap().contains("unsettled run")));
+    }
+
+    #[tokio::test]
+    async fn cold_start_evidence_survives_renderer_bootstrap() {
+        use svode_runtime::local::control::startup::{Cause, Failure, Stage};
+        for (cause, expected) in [
+            (Cause::Timeout, "LOCAL_STARTUP_TIMEOUT"),
+            (Cause::ProcessExited, "LOCAL_STARTUP_EXITED"),
+            (Cause::Disconnected, "LOCAL_STARTUP_DISCONNECTED"),
+            (Cause::ManagerFailed, "LOCAL_STARTUP_MANAGER_FAILED"),
+            (Cause::OwnerUnverified, "LOCAL_STARTUP_OWNER_UNVERIFIED"),
+            (Cause::SourceUnverified, "INSTALL_SOURCE_UNVERIFIED"),
+            (Cause::UpdateHost, "LOCAL_STARTUP_UPDATE_HOST"),
+            (Cause::Updating, "UPDATING_RESTARTING"),
+        ] {
+            let routes = RemoteRoutes::client_only(PathBuf::from("/unused-test-routes"));
+            let launch = routes.begin_local_home_startup().unwrap();
+            let failure = Failure {
+                cause,
+                stage: Stage::Channel,
+                elapsed_ms: 227,
+                exit_code: Some(7),
+            };
+            routes
+                .finish_local_home_startup(launch, Err(control_error(failure.into())))
+                .await;
+            routes.await_local_home_startup().await;
+            let failure = routes.local_start_failure.lock().unwrap().clone().unwrap();
+            assert!(matches!(failure, RuntimeError::Operation { code, evidence }
+                if code == expected && evidence["stage"] == "channel"
+                    && evidence["elapsedMs"] == 227 && evidence["exitCode"] == 7));
+        }
     }
 
     #[test]

@@ -23,8 +23,8 @@ use tokio::time::{Instant, sleep};
 
 use crate::channel::{ChannelClient, ChannelError};
 use crate::lifecycle::{LifecycleStatus, StopOutcome};
-#[cfg(unix)]
-use crate::ssh_bridge::wait_for_ready;
+pub mod startup;
+use startup::{Cause, Stage};
 use svode_protocol::{
     ClientClass, ClientHello, Projection, RequestAddress, SUPPORTED_GENERATIONS,
     routing::names::{STATUS_OPERATION, STOP_OPERATION},
@@ -44,6 +44,8 @@ const WINDOWS_DISCOVERY_TIMEOUT: Duration = Duration::from_secs(12);
 
 #[derive(Debug, thiserror::Error)]
 pub enum ControlError {
+    #[error(transparent)]
+    Startup(#[from] startup::Failure),
     #[error(transparent)]
     Transport(#[from] LocalError),
     #[error(transparent)]
@@ -180,6 +182,7 @@ enum Join<'a> {
     Spawned {
         pid: u32,
         started_at: Instant,
+        stage: &'a std::sync::Mutex<Stage>,
     },
 }
 
@@ -187,9 +190,9 @@ enum Join<'a> {
 impl Join<'_> {
     fn startup_deadline(self, peer_pid: u32) -> Option<Instant> {
         match self {
-            Self::Spawned { pid, started_at } if pid == peer_pid => {
-                Some(started_at + BOOTSTRAP_TIMEOUT)
-            }
+            Self::Spawned {
+                pid, started_at, ..
+            } if pid == peer_pid => Some(started_at + BOOTSTRAP_TIMEOUT),
             _ => None,
         }
     }
@@ -349,6 +352,10 @@ impl LocalControl {
                 Ok(None)
             };
         };
+        #[cfg(windows)]
+        if let Join::Spawned { stage, .. } = intent {
+            *stage.lock().unwrap() = Stage::Channel;
+        }
         self.authenticate(io, installed_layout, intent)
             .await
             .map(Some)
@@ -400,6 +407,10 @@ impl LocalControl {
             .map_err(ControlError::from);
         if let Ok(client) = &result {
             self.verify(client).await?;
+            #[cfg(windows)]
+            if let Join::Spawned { stage, .. } = intent {
+                *stage.lock().unwrap() = Stage::Authenticated;
+            }
         } else if !matches!(&result, Err(error) if incompatible(error)) {
             return result;
         }
@@ -735,24 +746,31 @@ impl LocalControl {
         // only when necessary, and retains the startup connection until it
         // obtains its own socket. Keep the authenticated bootstrap channel
         // alive while connecting the direct client, then retire the helper.
-        let deadline = Instant::now() + BOOTSTRAP_TIMEOUT;
+        let start = Instant::now();
+        let deadline = start + BOOTSTRAP_TIMEOUT;
         let mut child = Command::new(executable)
             .arg("stdio-bridge")
             .env(DESKTOP_BOOTSTRAP_ENV, "1")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
+            .stderr(Stdio::null())
             .kill_on_drop(true)
             .spawn()
-            .map_err(ControlError::Bootstrap)?;
+            .map_err(|_| startup::failed(start, Stage::Launch, Cause::LaunchFailed, None))?;
         let output = child.stdout.take().expect("piped bootstrap stdout");
         let input = child.stdin.take().expect("piped bootstrap stdin");
         let mut output = BufReader::new(output);
-        wait_for_ready(
-            &mut output,
-            deadline.saturating_duration_since(Instant::now()),
-        )
-        .await
-        .map_err(ControlError::Bootstrap)?;
+        let mut stage = Stage::ProcessStarted;
+        if let Err(cause) = startup::marker(&mut output, deadline, &mut stage).await {
+            // An exit of this helper proves nothing about the supervised server.
+            let exit = child
+                .try_wait()
+                .ok()
+                .flatten()
+                .and_then(|status| status.code());
+            return Err(startup::failed(start, stage, cause, exit));
+        }
+        stage = Stage::Channel;
         let direct = tokio::time::timeout_at(deadline, async {
             let bootstrap = timeout(
                 CONNECT_TIMEOUT,
@@ -760,6 +778,7 @@ impl LocalControl {
             )
             .await??;
             self.verify(&bootstrap).await?;
+            stage = Stage::Authenticated;
             let direct = self
                 .join_only()
                 .await?
@@ -771,7 +790,10 @@ impl LocalControl {
             drop(bootstrap);
             Ok::<_, ControlError>(direct)
         })
-        .await??;
+        .await
+        .map_err(ControlError::from)
+        .and_then(|result| result)
+        .map_err(|error| startup::describe(start, stage, error))?;
         // The bridge should exit on EOF, but its shutdown cannot affect the
         // already authenticated direct client or the manager-owned server.
         let remaining = deadline.saturating_duration_since(Instant::now());
@@ -795,29 +817,37 @@ impl LocalControl {
         } else {
             "--fixture-on-demand"
         };
+        let mut started_at = Instant::now();
         let mut candidate = match self.join_only().await {
             Ok(Some(client)) => return running(client).await,
-            Ok(None) => Some(
-                Command::new(executable)
-                    .arg(launch_arg)
-                    .creation_flags(DETACHED_PROCESS)
-                    .stdin(Stdio::null())
-                    .stdout(Stdio::null())
-                    .stderr(Stdio::null())
-                    .kill_on_drop(false)
-                    .spawn()
-                    .map_err(ControlError::Bootstrap)?,
-            ),
+            Ok(None) => {
+                started_at = Instant::now();
+                Some(
+                    Command::new(executable)
+                        .arg(launch_arg)
+                        .creation_flags(DETACHED_PROCESS)
+                        .stdin(Stdio::null())
+                        .stdout(Stdio::null())
+                        .stderr(Stdio::null())
+                        .kill_on_drop(false)
+                        .spawn()
+                        .map_err(|_| {
+                            startup::failed(started_at, Stage::Launch, Cause::LaunchFailed, None)
+                        })?,
+                )
+            }
             // Ownership may already be held without a ready pipe. Do not start
             // a contender based on a timeout or an absent endpoint.
             Err(ControlError::OwnerUnavailable) => None,
             Err(error) => return Err(error),
         };
 
+        let stage = std::sync::Mutex::new(Stage::ProcessStarted);
         let intent = match candidate.as_ref().and_then(|child| child.id()) {
             Some(pid) if self.installed => Join::Spawned {
                 pid,
-                started_at: Instant::now(),
+                started_at,
+                stage: &stage,
             },
             _ => Join::Existing,
         };
@@ -828,7 +858,9 @@ impl LocalControl {
             }
         })
         .await?;
-        running(client).await
+        running(client)
+            .await
+            .map_err(|error| startup::describe(started_at, Stage::Authenticated, error))
     }
 }
 
@@ -861,9 +893,12 @@ where
             }
         }
     };
-    tokio::select! {
+    let result = tokio::select! {
         exit = exited => {
             let exit = exit.map_err(ControlError::Bootstrap)?;
+            if let Join::Spawned {started_at, stage, ..} = intent {
+                return Err(startup::failed(started_at, *stage.lock().unwrap(), Cause::ProcessExited, exit.code()));
+            }
             Err(ControlError::Bootstrap(io::Error::other(format!(
                 "The on-demand runtime exited without a verified channel: {exit}"
             ))))
@@ -875,7 +910,22 @@ where
                 discover.await
             }
         } => result,
-    }
+    };
+    let Join::Spawned {
+        started_at, stage, ..
+    } = intent
+    else {
+        return result;
+    };
+    result.map_err(|error| {
+        let stage = *stage.lock().unwrap();
+        if Instant::now() >= deadline && (matches!(error, ControlError::OwnerUnavailable)
+            || matches!(&error, ControlError::Installation(e) if e.code == "INSTALL_UPDATE_IN_PROGRESS")) {
+            startup::failed(started_at, stage, Cause::Timeout, None)
+        } else {
+            startup::describe(started_at, stage, error)
+        }
+    })
 }
 
 async fn admit_staging<F: Future<Output = Result<LifecycleStatus, ControlError>>>(
@@ -1057,7 +1107,11 @@ mod tests {
         let start = Instant::now();
         assert!(matches!(
             control.bootstrap(&helper).await,
-            Err(ControlError::Bootstrap(error)) if error.kind() == io::ErrorKind::TimedOut
+            Err(ControlError::Startup(startup::Failure {
+                cause: Cause::Timeout,
+                stage: Stage::ProcessStarted,
+                ..
+            }))
         ));
         assert!(
             (BOOTSTRAP_TIMEOUT..=BOOTSTRAP_TIMEOUT + Duration::from_millis(10))
@@ -1258,8 +1312,13 @@ mod tests {
         let host = Arc::new(RuntimeHost::open(dir.path()).unwrap());
         let control = LocalControl::installed(dir.path(), "test");
         let (io, server) = duplex(8192);
+        let stage = &std::sync::Mutex::new(Stage::ProcessStarted);
         let started_at = Instant::now();
-        let intent = Join::Spawned { pid: 7, started_at };
+        let intent = Join::Spawned {
+            stage,
+            pid: 7,
+            started_at,
+        };
         // The pipe itself appears after the old discovery timeout.
         let mut pipe = Some(io);
         let io = wait_for_windows_server(
@@ -1299,6 +1358,7 @@ mod tests {
         let remaining = started_at + Duration::from_secs(40) - Instant::now();
         let ordinary = Duration::from_secs(3);
         let fresh = Join::Spawned {
+            stage,
             pid: 7,
             started_at: Instant::now(),
         };
@@ -1329,8 +1389,13 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn bootstrap_registration_contention_and_welcome_share_one_deadline() {
+        let stage = &std::sync::Mutex::new(Stage::ProcessStarted);
         let started_at = Instant::now();
-        let intent = Join::Spawned { pid: 7, started_at };
+        let intent = Join::Spawned {
+            stage,
+            pid: 7,
+            started_at,
+        };
         let registered = check_initial_image(intent, 7, || {
             ready(if started_at.elapsed() < Duration::from_secs(15) {
                 Err(contention())
@@ -1345,8 +1410,30 @@ mod tests {
 
         let (io, mut server) = tokio::io::duplex(8192);
         let control = LocalControl::installed("fixture", "test");
-        let result = connect_interface(io, control.hello(), intent, Some(7)).await;
-        assert!(matches!(result, Err(ControlError::Timeout(_))));
+        *stage.lock().unwrap() = Stage::Channel;
+        let mut pipe = Some(io);
+        let result = wait_for_windows_server(
+            intent,
+            || {
+                let io = pipe.take().expect("one Hello on the original pipe");
+                let hello = control.hello();
+                async move {
+                    connect_interface(io, hello, intent, Some(7))
+                        .await
+                        .map(Some)
+                }
+            },
+            std::future::pending(),
+        )
+        .await;
+        assert!(matches!(
+            result,
+            Err(ControlError::Startup(startup::Failure {
+                cause: Cause::Timeout,
+                stage: Stage::Channel,
+                ..
+            }))
+        ));
         assert!(started_at.elapsed().abs_diff(BOOTSTRAP_TIMEOUT) <= Duration::from_millis(1));
         use crate::framing::read_frame;
         assert!(read_frame(&mut server).await.unwrap().is_some());
@@ -1355,8 +1442,13 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn bootstrap_stops_on_exit_even_during_registration() {
+        let stage = &std::sync::Mutex::new(Stage::ProcessStarted);
         let started_at = Instant::now();
-        let intent = Join::Spawned { pid: 7, started_at };
+        let intent = Join::Spawned {
+            stage,
+            pid: 7,
+            started_at,
+        };
         let result = wait_for_windows_server(
             intent,
             || check_initial_image::<Option<()>, _>(intent, 7, || ready(Err(contention()))),
@@ -1366,16 +1458,31 @@ mod tests {
             },
         )
         .await;
-        assert!(matches!(result, Err(ControlError::Bootstrap(_))));
+        assert!(matches!(
+            result,
+            Err(ControlError::Startup(startup::Failure {
+                cause: Cause::ProcessExited,
+                exit_code: Some(0),
+                ..
+            }))
+        ));
         assert!(started_at.elapsed() < Duration::from_secs(2));
     }
 
     #[tokio::test(start_paused = true)]
     async fn bootstrap_limits_pipe_wait_to_the_original_launch_budget() {
         for installed in [true, false] {
+            let stage = &std::sync::Mutex::new(Stage::ProcessStarted);
             let started_at = Instant::now();
             let (intent, limit) = if installed {
-                (Join::Spawned { pid: 7, started_at }, BOOTSTRAP_TIMEOUT)
+                (
+                    Join::Spawned {
+                        stage,
+                        pid: 7,
+                        started_at,
+                    },
+                    BOOTSTRAP_TIMEOUT,
+                )
             } else {
                 (Join::Existing, WINDOWS_DISCOVERY_TIMEOUT)
             };
@@ -1384,7 +1491,11 @@ mod tests {
                     .await;
             assert!(matches!(
                 result,
-                Err(ControlError::Timeout(_) | ControlError::OwnerUnavailable)
+                Err(ControlError::Startup(startup::Failure {
+                    cause: Cause::Timeout,
+                    stage: Stage::ProcessStarted,
+                    ..
+                }) | ControlError::OwnerUnavailable)
             ));
             assert!(started_at.elapsed().abs_diff(limit) <= Duration::from_millis(1));
         }
@@ -1392,8 +1503,13 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn slow_inventory_does_not_extend_the_registration_wait() {
+        let stage = &std::sync::Mutex::new(Stage::ProcessStarted);
         let started_at = Instant::now();
-        let intent = Join::Spawned { pid: 7, started_at };
+        let intent = Join::Spawned {
+            stage,
+            pid: 7,
+            started_at,
+        };
         sleep(Duration::from_secs(39)).await;
         let result = check_initial_image::<(), _>(intent, 7, || ready(Err(contention()))).await;
         assert!(matches!(result, Err(ControlError::Installation(_))));
@@ -1403,22 +1519,35 @@ mod tests {
 
     #[tokio::test]
     async fn bootstrap_waits_for_its_servers_first_image_check() {
+        let stage = &std::sync::Mutex::new(Stage::ProcessStarted);
         let started_at = Instant::now();
         let mut results = [Err(contention()), Err(contention()), Ok(42)].into_iter();
-        let image = check_initial_image(Join::Spawned { pid: 7, started_at }, 7, || {
-            ready(results.next().unwrap())
-        })
+        let image = check_initial_image(
+            Join::Spawned {
+                stage,
+                pid: 7,
+                started_at,
+            },
+            7,
+            || ready(results.next().unwrap()),
+        )
         .await;
         assert_eq!(image.unwrap(), 42);
     }
 
     #[tokio::test]
     async fn bootstrap_does_not_retry_other_peers_ordinary_joins_or_expired_waits() {
+        let stage = &std::sync::Mutex::new(Stage::ProcessStarted);
         let started_at = Instant::now();
         for intent in [
             Join::Existing,
-            Join::Spawned { pid: 8, started_at },
             Join::Spawned {
+                stage,
+                pid: 8,
+                started_at,
+            },
+            Join::Spawned {
+                stage,
                 pid: 7,
                 started_at: Instant::now() - BOOTSTRAP_TIMEOUT,
             },
@@ -1436,11 +1565,18 @@ mod tests {
 
     #[tokio::test]
     async fn bootstrap_preserves_refusals_even_after_contention() {
+        let stage = &std::sync::Mutex::new(Stage::ProcessStarted);
         let started_at = Instant::now();
         let mut results = [contention(), ControlError::UnknownOwner].into_iter();
-        let result = check_initial_image(Join::Spawned { pid: 7, started_at }, 7, || {
-            ready(Err::<(), _>(results.next().unwrap()))
-        })
+        let result = check_initial_image(
+            Join::Spawned {
+                stage,
+                pid: 7,
+                started_at,
+            },
+            7,
+            || ready(Err::<(), _>(results.next().unwrap())),
+        )
         .await;
         assert!(matches!(result, Err(ControlError::UnknownOwner)));
 
@@ -1448,9 +1584,15 @@ mod tests {
             "INSTALL_IO_ERROR",
             "refused",
         ));
-        let result = check_initial_image(Join::Spawned { pid: 7, started_at }, 7, || {
-            ready(Err::<(), _>(other.take().expect("unexpected retry").into()))
-        })
+        let result = check_initial_image(
+            Join::Spawned {
+                stage,
+                pid: 7,
+                started_at,
+            },
+            7,
+            || ready(Err::<(), _>(other.take().expect("unexpected retry").into())),
+        )
         .await;
         assert!(
             matches!(result, Err(ControlError::Installation(error)) if error.code == "INSTALL_IO_ERROR")

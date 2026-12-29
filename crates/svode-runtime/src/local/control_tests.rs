@@ -354,7 +354,13 @@ async fn explicit_start_reselects_the_same_waiting_image_after_owner_exit() {
     // The test executable deliberately exits before sending Ready. Publication
     // must survive that lost reply, and the original error must reach Desktop.
     assert!(
-        matches!(result, Err(ControlError::Bootstrap(_))),
+        matches!(
+            result,
+            Err(ControlError::Startup(startup::Failure {
+                cause: Cause::Disconnected,
+                ..
+            }))
+        ),
         "{:?}",
         result.err()
     );
