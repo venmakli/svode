@@ -562,7 +562,7 @@ if (process.env.SVODE_SESSION_OPEN_FOCUS_DOM !== "1") {
       generatedAt: "2026-10-16T10:00:00Z",
       projectPath: "/project",
       status: "ok",
-      cache: { mode: "fingerprint-hit", hit: true, sourceHits: 1, sourceMisses: 0 },
+      cache: { mode: "current" },
       sessions,
       summary: {
         returnedSessions: sessions.length,
@@ -571,7 +571,21 @@ if (process.env.SVODE_SESSION_OPEN_FOCUS_DOM !== "1") {
         malformedLines: 0,
         sourceErrors: 0,
       },
-      sources: [],
+      sources: [
+        {
+          source: "codex",
+          status: "ok",
+          readAt: "2026-10-16T10:00:00Z",
+          counts: {
+            recordsRead: sessions.length,
+            candidates: sessions.length,
+            returnedSessions: sessions.length,
+            unresolvedCandidates: 0,
+            incompleteCandidates: 0,
+          },
+          diagnostics: [],
+        },
+      ],
     };
   }
 
