@@ -73,23 +73,32 @@ async fn start(layout: &Layout, config: &Path) -> tokio::process::Child {
     let name = concat!(module_path!(), "::observation_child")
         .strip_prefix(concat!(env!("CARGO_CRATE_NAME"), "::"))
         .unwrap();
-    let mut child = Command::new(svode_install::select_installed_server(layout).unwrap())
+    let mut command = Command::new(svode_install::select_installed_server(layout).unwrap());
+    command
         .args(["--ignored", "--exact", name])
         .env(CHILD, config)
         .env("HOME", config.parent().unwrap())
-        .kill_on_drop(true)
-        .spawn()
-        .unwrap();
+        .kill_on_drop(true);
     timeout(Duration::from_secs(30), async {
+        // A concurrent fork on Linux may briefly retain the descriptor
+        // that the installation fixture used to copy this executable.
+        let mut child = loop {
+            match command.spawn() {
+                Err(error) if error.kind() == io::ErrorKind::ExecutableFileBusy => {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+                result => break result.unwrap(),
+            }
+        };
         while !config.join("ready").exists() {
             assert!(child.try_wait().unwrap().is_none());
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
+        fs::remove_file(config.join("ready")).unwrap();
+        child
     })
     .await
-    .unwrap();
-    fs::remove_file(config.join("ready")).unwrap();
-    child
+    .unwrap()
 }
 
 #[tokio::test]

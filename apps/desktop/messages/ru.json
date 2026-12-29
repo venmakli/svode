@@ -3335,6 +3335,7 @@
   "settings_machines_quit_unknown": "После выхода из Svode сервер может продолжить работу.",
   "settings_machines_indicator_mac": "Значок в строке меню показывает работу сервера. {afterQuit} Если значка нет, сервер всё ещё может работать. В Finder нажмите правой кнопкой на Svode, выберите «Показать содержимое пакета» и откройте Contents → Helpers → «Проверить сервер Svode».",
   "settings_machines_indicator_windows": "Значок в области уведомлений показывает работу сервера. {afterQuit} Если значок скрыт или отсутствует, сервер всё ещё может работать. В меню «Пуск» откройте «Проверить сервер Svode».",
+  "settings_machines_indicator_linux": "Если панель поддерживает AppIndicator или StatusNotifierItem, значок Svode в трее показывает активность сервера. {afterQuit} Сервер может работать и без значка. Проверить состояние можно здесь.",
   "settings_machines_machine_unreachable_note": "Проверьте машину и сеть, затем повторно проверьте состояние.",
   "settings_machines_this_computer": "Этот компьютер",
   "settings_machines_add": "Добавить машину",

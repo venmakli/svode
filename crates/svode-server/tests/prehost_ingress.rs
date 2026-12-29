@@ -24,7 +24,6 @@ const PENDING: &str = "INSTALL_UPDATE_INVALID";
 const UNKNOWN: &str = "INSTALL_LEGACY_COMPLETION_UNVERIFIED";
 const CONTENDED: &str = "INSTALL_UPDATE_IN_PROGRESS";
 
-#[cfg(target_os = "macos")]
 #[tokio::test]
 async fn indicator_refuses_a_redirected_home_without_installing_or_starting() {
     let fixture = Fixture::new();
@@ -32,6 +31,11 @@ async fn indicator_refuses_a_redirected_home_without_installing_or_starting() {
     for arg in ["--check-server", "--server-indicator"] {
         let result = fixture.command().arg(arg).output().await.unwrap();
         assert!(!result.status.success());
+        if arg == "--server-indicator" {
+            assert!(
+                String::from_utf8_lossy(&result.stderr).contains("No verified installed Svode")
+            );
+        }
         assert_eq!(fixture.snapshot(), before);
     }
 }

@@ -1085,7 +1085,6 @@ async fn current_short_source_native_registered_alias_reads_physical_index_witho
     assert!(startup.lifecycle.status().work.is_empty());
 }
 
-#[cfg(any(target_os = "macos", windows))]
 #[tokio::test]
 async fn passive_observation_cannot_clear_the_recovery_fence() {
     let startup = GlobalFixture::restart(Fixture::new().await).await;

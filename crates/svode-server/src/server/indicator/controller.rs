@@ -5,11 +5,14 @@ use super::ui::{self, Action, Update, tr};
 use super::{Result, SHOW, guard_installation_command, native};
 use std::io::{self, Write};
 use std::path::Path;
+#[cfg(not(target_os = "linux"))]
 use std::sync::mpsc::Sender;
 use std::time::Duration;
 use svode_runtime::local::observation::menu::{MenuSummary, StopDialog, StopStep};
 use svode_runtime::local::observation::{ServerObserver, ServerState};
 use tokio::sync::mpsc;
+#[cfg(target_os = "linux")]
+use tokio::sync::mpsc::UnboundedSender as Sender;
 
 #[derive(Default)]
 struct Confirmation {
@@ -141,7 +144,12 @@ pub(super) async fn serve(
                     }
                 }
                 Some(action @ (Action::Open | Action::Settings)) => {
-                    if native::open_desktop(action == Action::Settings).is_err() {
+                    let settings = action == Action::Settings;
+                    #[cfg(target_os = "linux")]
+                    let opened = native::open_desktop(settings).await;
+                    #[cfg(not(target_os = "linux"))]
+                    let opened = native::open_desktop(settings);
+                    if opened.is_err() {
                         updates.send(Update::Notice(tr("Could not open Svode. Check your Desktop installation.", "Не удалось открыть Svode. Проверьте установку приложения.").into()))?;
                     } else if expected.is_none() {
                         return Ok(());

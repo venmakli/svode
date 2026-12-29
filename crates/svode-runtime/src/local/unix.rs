@@ -387,17 +387,14 @@ async fn accept_owner(listener: &UnixListener, uid: u32) -> Result<UnixStream, L
     }
 }
 
-#[cfg(target_os = "macos")]
 pub(super) struct ObservationListener {
     listener: UnixListener,
     _socket: SocketFile,
     uid: u32,
 }
 
-#[cfg(target_os = "macos")]
 pub(super) type ObservationStream = UnixStream;
 
-#[cfg(target_os = "macos")]
 impl ObservationListener {
     pub(super) async fn bind(server: &LocalListener) -> Result<Self, LocalError> {
         let dir = StateDir::existing(server.host.config_dir())?;
@@ -414,7 +411,6 @@ impl ObservationListener {
     }
 }
 
-#[cfg(target_os = "macos")]
 pub(super) async fn connect_observer(
     config: &Path,
 ) -> Result<(UnixStream, NativeProcessObservation), LocalError> {

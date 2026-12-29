@@ -1582,7 +1582,7 @@ impl Lifecycle {
 
     /// Read the same admission state as idle retirement. A detached read and
     /// the startup fence are reasons to stay alive, never interruptible jobs.
-    #[cfg(any(target_os = "macos", windows))]
+    #[cfg(any(target_os = "macos", target_os = "linux", windows))]
     pub(crate) fn passive_snapshot(
         &self,
         clients: usize,

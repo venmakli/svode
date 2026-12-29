@@ -12,7 +12,11 @@ use svode_core::process::native_sources::observe_current_native_source;
 use svode_install::{InstalledPeerImage, Layout};
 use svode_runtime::lifecycle::Supervisor;
 mod controller;
+#[cfg(target_os = "linux")]
+mod linux;
 mod ui;
+#[cfg(target_os = "linux")]
+use linux as native;
 #[cfg(windows)]
 mod windows;
 #[cfg(windows)]
@@ -42,6 +46,7 @@ pub(super) fn run(args: impl Iterator<Item = OsString>) -> Result<ExitCode> {
     update::refuse_preparation_restart()?;
     let args = args.collect::<Vec<_>>();
     let resident = match args.as_slice() {
+        #[cfg(not(target_os = "linux"))]
         [flag] if flag == "--check-server" => false,
         [flag] if flag == CHILD && !io::stdin().is_terminal() => true,
         _ => return Err("Invalid indicator arguments".into()),
@@ -62,10 +67,23 @@ pub(super) fn run(args: impl Iterator<Item = OsString>) -> Result<ExitCode> {
     };
 
     let (actions, inbox) = mpsc::unbounded_channel();
+    #[cfg(target_os = "linux")]
+    let (updates, events) = mpsc::unbounded_channel();
+    #[cfg(not(target_os = "linux"))]
     let (updates, events) = std::sync::mpsc::channel();
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?;
+    // The D-Bus service and observer are both async. AppKit and Win32
+    // instead need the main thread for their native event loop.
+    #[cfg(target_os = "linux")]
+    runtime.block_on(async {
+        tokio::select! {
+            outcome = controller::serve(&config, expected, requests, inbox, updates) => outcome,
+            outcome = native::run(actions, events) => outcome,
+        }
+    })?;
+    #[cfg(not(target_os = "linux"))]
     std::thread::Builder::new()
         .name("indicator-observer".into())
         .spawn(move || {
@@ -74,6 +92,7 @@ pub(super) fn run(args: impl Iterator<Item = OsString>) -> Result<ExitCode> {
                 &config, expected, requests, inbox, updates,
             ));
         })?;
+    #[cfg(not(target_os = "linux"))]
     native::run(resident, actions, events)?;
     Ok(ExitCode::SUCCESS)
 }
@@ -145,6 +164,11 @@ async fn graphical_session() -> bool {
 }
 
 fn command(binary: &Path, supervisor: Supervisor) -> Command {
+    #[cfg(target_os = "linux")]
+    {
+        let _ = supervisor;
+        Command::new(binary)
+    }
     #[cfg(target_os = "macos")]
     {
         if supervisor != Supervisor::LaunchdBackground {
@@ -247,6 +271,10 @@ pub(super) async fn supervise(instance: String, supervisor: Supervisor, requests
         let Some(binary) = selected else {
             return Ok(None);
         };
+        #[cfg(target_os = "linux")]
+        if !linux::wait_for_tray().await {
+            return Ok(None);
+        }
         spawn(&mut command(&binary, supervisor), &instance)
             .await
             .map(Some)
@@ -260,7 +288,16 @@ async fn monitor<F: Future<Output = io::Result<Option<Child>>>>(
 ) {
     let mut failures = 0;
     loop {
-        match start().await {
+        // Linux may be waiting for the first panel of a graphical session.
+        // There is no one-shot reveal on Linux, only the lifetime signal.
+        #[cfg(target_os = "linux")]
+        let started = tokio::select! {
+            outcome = start() => outcome,
+            None = requests.recv() => return,
+        };
+        #[cfg(not(target_os = "linux"))]
+        let started = start().await;
+        match started {
             Ok(None) => return,
             Ok(Some(mut child)) => {
                 let started = tokio::time::Instant::now();

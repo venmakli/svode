@@ -1,4 +1,4 @@
-//! Text and commands shared by the two native server indicators. Only the
+//! Text and commands shared by the native server indicators. Only the
 //! confirmation, never a tooltip/status row, receives the full inventory.
 
 use super::native;
@@ -151,6 +151,9 @@ pub(super) fn menu(summary: &MenuSummary, reveal: bool) -> Update {
             match summary.login {
                 BootStart::AfterLogin => tr("Starts at login", "Запускается при входе"),
                 BootStart::NotStarted => tr("Does not start at login", "Не запускается при входе"),
+                BootStart::WithoutLogin if cfg!(target_os = "linux") => {
+                    tr("Starts without login", "Запускается без входа пользователя")
+                }
                 BootStart::WithoutLogin | BootStart::Unknown => {
                     tr("Login launch unconfirmed", "Автозапуск не подтверждён")
                 }

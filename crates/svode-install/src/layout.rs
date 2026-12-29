@@ -946,7 +946,7 @@ pub(crate) fn decode_runtime_record(dir: PathBuf, bytes: &[u8]) -> Result<Runtim
 }
 
 fn local_observation(record: &RuntimeRecord, image: Option<&str>) -> bool {
-    cfg!(any(target_os = "macos", windows))
+    cfg!(any(target_os = "macos", target_os = "linux", windows))
         && record.kind == RuntimeKind::Desktop
         && image.is_some()
 }

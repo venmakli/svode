@@ -1074,7 +1074,7 @@ enum IndicatorAction {
 fn indicator_action(
     args: impl IntoIterator<Item = impl AsRef<std::ffi::OsStr>>,
 ) -> Option<IndicatorAction> {
-    if !cfg!(any(target_os = "macos", windows)) {
+    if !cfg!(any(target_os = "linux", target_os = "macos", windows)) {
         return None;
     }
     let mut args = args.into_iter().skip(1);
@@ -1401,7 +1401,7 @@ mod tests {
     use super::*;
 
     #[test]
-    #[cfg(any(target_os = "macos", windows))]
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
     fn indicator_launch_requests_home_without_changing_normal_restore() {
         let state = AppWindowState::new();
         assert_eq!(indicator_action(["svode"]), None);

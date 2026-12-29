@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 use svode_core::process::native_sources::{NativeExecutableSource, NativeProcessObservation};
 use svode_install::{InstalledPeerImage, Layout, ObservationSelection};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-#[cfg(target_os = "macos")]
+#[cfg(unix)]
 use tokio::net::UnixStream as ClientStream;
 #[cfg(windows)]
 use tokio::net::windows::named_pipe::NamedPipeClient as ClientStream;
@@ -165,9 +165,9 @@ pub enum ServerState {
 pub struct ServerObserver {
     control: LocalControl,
     stream: Option<Subscription>,
-    #[cfg(all(feature = "test-support", target_os = "macos"))]
+    #[cfg(all(feature = "test-support", unix))]
     fixture: Option<Layout>,
-    #[cfg(all(any(test, feature = "test-support"), target_os = "macos"))]
+    #[cfg(all(any(test, feature = "test-support"), unix))]
     hold_reply: Option<(oneshot::Sender<()>, oneshot::Receiver<()>)>,
 }
 
@@ -184,15 +184,15 @@ impl ServerObserver {
         Self {
             control: LocalControl::installed(config, build),
             stream: None,
-            #[cfg(all(feature = "test-support", target_os = "macos"))]
+            #[cfg(all(feature = "test-support", unix))]
             fixture: None,
-            #[cfg(all(any(test, feature = "test-support"), target_os = "macos"))]
+            #[cfg(all(any(test, feature = "test-support"), unix))]
             hold_reply: None,
         }
     }
 
     /// Redirect only the passive read. LocalControl still requires the installed account.
-    #[cfg(all(feature = "test-support", target_os = "macos"))]
+    #[cfg(all(feature = "test-support", unix))]
     pub fn for_test(config: PathBuf, layout: Layout) -> Self {
         Self {
             fixture: Some(layout),
@@ -200,7 +200,7 @@ impl ServerObserver {
         }
     }
 
-    #[cfg(all(any(test, feature = "test-support"), target_os = "macos"))]
+    #[cfg(all(any(test, feature = "test-support"), unix))]
     pub fn hold_next_reply_for_test(&mut self) -> (oneshot::Receiver<()>, oneshot::Sender<()>) {
         let (ready, received) = oneshot::channel();
         let (release, wait) = oneshot::channel();
@@ -245,7 +245,7 @@ impl ServerObserver {
     async fn sample(&mut self, inventory: bool) -> ServerState {
         let stream = self.stream.take();
         let layout = self.control.installed_layout();
-        #[cfg(all(feature = "test-support", target_os = "macos"))]
+        #[cfg(all(feature = "test-support", unix))]
         let layout = self.fixture.clone().map_or(layout, Ok);
         let Ok(layout) = layout else {
             return ServerState::Unknown;
@@ -302,7 +302,7 @@ impl ServerObserver {
         let snapshot = timeout(REQUEST_TIMEOUT, subscription.request(inventory))
             .await
             .ok()??;
-        #[cfg(all(any(test, feature = "test-support"), target_os = "macos"))]
+        #[cfg(all(any(test, feature = "test-support"), unix))]
         if let Some((ready, wait)) = self.hold_reply.take() {
             ready.send(()).ok()?;
             wait.await.ok()?;
@@ -397,5 +397,5 @@ async fn receive(io: &mut ClientStream) -> io::Result<Observation> {
     serde_json::from_slice(&bytes).map_err(io::Error::other)
 }
 
-#[cfg(all(test, target_os = "macos"))]
+#[cfg(all(test, unix))]
 mod tests;

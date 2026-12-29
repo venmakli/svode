@@ -48,6 +48,8 @@ export function serverIndicatorHint(
     return m.settings_machines_indicator_mac({ afterQuit });
   if (/^win/i.test(platform))
     return m.settings_machines_indicator_windows({ afterQuit });
+  if (/^linux/i.test(platform))
+    return m.settings_machines_indicator_linux({ afterQuit });
 }
 
 export function lastLogoutLabel(guarantees: RuntimeGuaranteesDto | null) {

@@ -3329,6 +3329,7 @@
   "settings_machines_quit_unknown": "The server may keep running after you quit Svode.",
   "settings_machines_indicator_mac": "The menu bar icon shows server activity. {afterQuit} The server may still be running without an icon. In Finder, right-click Svode, choose “Show Package Contents” and open Contents → Helpers → Check Svode Server.",
   "settings_machines_indicator_windows": "The notification area icon shows server activity. {afterQuit} The server may still be running if the icon is hidden or missing. Open “Check Svode Server” from the Start menu.",
+  "settings_machines_indicator_linux": "The Svode tray icon shows server activity on panels that support AppIndicator or StatusNotifierItem. {afterQuit} The server can run without an icon. You can check its status here.",
   "settings_machines_machine_unreachable_note": "Check the host and network, then check status again.",
   "settings_machines_this_computer": "This computer",
   "settings_machines_add": "Add machine",

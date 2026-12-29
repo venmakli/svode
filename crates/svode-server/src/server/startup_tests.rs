@@ -66,7 +66,6 @@ async fn passive_join_keeps_its_short_welcome_deadline() {
     assert!(matches!(result, Err(error) if error.is::<Elapsed>()));
 }
 
-#[cfg(target_os = "macos")]
 #[tokio::test]
 async fn passive_observation_never_restarts_the_real_idle_clock() {
     use std::{fs, os::unix::fs::PermissionsExt};

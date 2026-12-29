@@ -17,6 +17,37 @@ static id decode(const char *text) {
     return [NSJSONSerialization JSONObjectWithData:data options:NSJSONReadingFragmentsAllowed error:nil];
 }
 
+// Each petal starts at the centre gap and rounds its outer corner more deeply.
+static void petal(CGFloat x, CGFloat y, CGFloat dx, CGFloat dy) {
+    NSPoint inner = NSMakePoint(x, y), outer = NSMakePoint(x + dx, y + dy);
+    NSPoint a = NSMakePoint(outer.x, y), b = NSMakePoint(x, outer.y);
+    NSBezierPath *path = [NSBezierPath bezierPath];
+    [path moveToPoint:NSMakePoint(x + dx / 2, y)];
+    [path appendBezierPathWithArcFromPoint:a toPoint:outer radius:1.25];
+    [path appendBezierPathWithArcFromPoint:outer toPoint:b radius:fabs(dx) - 1.5];
+    [path appendBezierPathWithArcFromPoint:b toPoint:inner radius:1.25];
+    [path appendBezierPathWithArcFromPoint:inner toPoint:a radius:1.25];
+    [path closePath];
+    [path fill];
+}
+
+static NSImage *svodeIcon(NSString *name) {
+    // Keep a full point between the four petals at menu-bar scale. AppKit
+    // colours the template for the current background and selection.
+    NSImage *image = [NSImage imageWithSize:NSMakeSize(16, 16) flipped:YES drawingHandler:^BOOL(NSRect rect) {
+        CGFloat x = NSMidX(rect), y = NSMidY(rect);
+        [NSColor.blackColor setFill];
+        petal(x - 0.5, y - 0.5, -7, -7);
+        petal(x + 0.5, y - 0.5, 5.5, -5.5);
+        petal(x - 0.5, y + 0.5, -6.5, 6.5);
+        petal(x + 0.5, y + 0.5, 7.5, 7.5);
+        return YES;
+    }];
+    [image setTemplate:YES];
+    image.accessibilityDescription = name;
+    return image;
+}
+
 @interface SvodeMenu : NSObject <NSMenuDelegate>
 @property void *context;
 @property Poll poll;
@@ -54,10 +85,7 @@ static id decode(const char *text) {
         self.item = [NSStatusBar.systemStatusBar statusItemWithLength:NSSquareStatusItemLength];
         NSStatusBarButton *button = self.item.button;
         NSString *name = self.labels[@"icon"];
-        if (@available(macOS 11.0, *)) {
-            button.image = [NSImage imageWithSystemSymbolName:@"server.rack" accessibilityDescription:name];
-        }
-        if (!button.image) button.title = @"S";
+        button.image = svodeIcon(name);
         button.toolTip = name;
         button.accessibilityLabel = name;
         self.item.menu = self.menu;

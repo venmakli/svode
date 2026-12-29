@@ -50,7 +50,7 @@ test("the server check belongs only to installed local Desktops and follows the 
       pending: null,
     },
   };
-  expect(serverIndicatorHint(local, "Linux x86_64")).toBeUndefined();
+  expect(serverIndicatorHint(local, "unknown")).toBeUndefined();
   expect(
     serverIndicatorHint({ ...local, localClient: false }, "Win32"),
   ).toBeUndefined();
@@ -60,6 +60,12 @@ test("the server check belongs only to installed local Desktops and follows the 
   try {
     for (const locale of ["ru", "en"] as const) {
       setLocale(locale, { reload: false });
+      const linux = serverIndicatorHint(local, "Linux x86_64");
+      expect(linux).toContain("StatusNotifierItem");
+      expect(linux).toContain(locale === "ru" ? "подключений" : "connections");
+      expect(linux).toContain(
+        locale === "ru" ? "без значка" : "without an icon",
+      );
       const windows = serverIndicatorHint(local, "Win32");
       expect(windows).toContain(locale === "ru" ? "Пуск" : "Start menu");
       expect(windows).toContain(

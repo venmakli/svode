@@ -4,11 +4,9 @@ mod bridge;
 mod connection;
 #[cfg(target_os = "macos")]
 mod descriptor_limit;
-#[cfg(any(target_os = "macos", windows))]
 mod indicator;
 #[cfg(unix)]
 mod launch;
-#[cfg(any(target_os = "macos", windows))]
 mod menu;
 mod project_host;
 #[cfg(unix)]
@@ -92,7 +90,8 @@ pub fn run(args: impl IntoIterator<Item = OsString>) -> Result<ExitCode> {
     let command = args.peek().and_then(|value| value.to_str());
     match command {
         #[cfg(target_os = "macos")]
-        Some("--check-server" | "--server-indicator") => return indicator::run(args),
+        Some("--check-server") => return indicator::run(args),
+        Some("--server-indicator") => return indicator::run(args),
         Some("--help" | "-h") => println!(
             "Usage:
   svode-server start [--project <folder> ...]
@@ -318,7 +317,6 @@ async fn run_installation(
 
 // Explicit isolated fixtures and guarded installed Desktop preparations share
 // the single common protected placement without promoting FixtureInstall into production.
-#[cfg(any(target_os = "macos", windows))]
 fn installed_config() -> Result<PathBuf> {
     let home = svode_install::effective_home()?;
     let layout = Layout::user()?;
@@ -990,21 +988,18 @@ async fn serve(
     let mut update_check = tokio::time::interval(Duration::from_millis(250));
     update_check.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut replacement = None;
-    let check_updates = installed.is_some() || (cfg!(windows) && permanent);
+    let installed_host = installed.is_some() || (cfg!(windows) && permanent);
     #[cfg(windows)]
     let mut listener = listener;
 
-    #[cfg(any(target_os = "macos", windows))]
-    let mut observers = if installed.is_some() || (cfg!(windows) && permanent) || cfg!(test) {
+    let mut observers = if installed_host || cfg!(test) {
         svode_runtime::local::observation::ObservationServer::bind(&listener)
             .await
             .ok()
     } else {
         None
     };
-    #[cfg(any(target_os = "macos", windows))]
     let mut indicator = JoinSet::new();
-    #[cfg(any(target_os = "macos", windows))]
     if installed.is_some()
         && let Some(server) = &mut observers
         && installed_config().as_deref().ok() == Some(runtime.config_dir())
@@ -1020,7 +1015,6 @@ async fn serve(
     let idle = tokio::time::sleep(IDLE_GRACE);
     tokio::pin!(idle);
     let mut result: Result<()> = loop {
-        #[cfg(any(target_os = "macos", windows))]
         let connected = clients.len();
         tokio::select! {
             biased;
@@ -1032,7 +1026,7 @@ async fn serve(
                     break Err(error.into());
                 }
             },
-            _ = update_check.tick(), if check_updates => {
+            _ = update_check.tick(), if installed_host => {
                 #[cfg(windows)]
                 if permanent {
                     match windows_service::reserve(runtime.config_dir(), &lifecycle).await {
@@ -1181,7 +1175,6 @@ async fn serve(
                 }
             },
             _ = async {
-                #[cfg(any(target_os = "macos", windows))]
                 if let Some(observer) = &mut observers {
                     if observer.step(&lifecycle, connected).await.is_err() {
                         observers = None;
@@ -1192,14 +1185,11 @@ async fn serve(
             } => {}
         }
     };
-    #[cfg(any(target_os = "macos", windows))]
-    {
-        drop(observers);
-        // Closing the request channel lets the host reap the indicator
-        // before publication. A stuck indicator must not delay retirement.
-        let _ = tokio::time::timeout(Duration::from_millis(250), indicator.join_next()).await;
-        indicator.shutdown().await;
-    }
+    drop(observers);
+    // Closing the request channel lets the host reap the indicator
+    // before publication. A stuck indicator must not delay retirement.
+    let _ = tokio::time::timeout(Duration::from_millis(250), indicator.join_next()).await;
+    indicator.shutdown().await;
     drop(agent_listener);
     // Close scheduler intake before draining clients. On Windows the scheduler
     // can keep making progress independently of this loop.

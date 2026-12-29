@@ -3,7 +3,7 @@ use std::path::Path;
 use svode_runtime::lifecycle::BootStart;
 use svode_runtime::local::observation::{ServerState, menu::MenuSummary};
 
-#[cfg(target_os = "macos")]
+#[cfg(unix)]
 async fn login(config: &Path) -> BootStart {
     use super::service::Config;
 
@@ -28,7 +28,7 @@ pub(super) async fn summary(config: &Path, state: &ServerState) -> MenuSummary {
     MenuSummary::from_state(state, login(config).await)
 }
 
-#[cfg(all(test, target_os = "macos"))]
+#[cfg(all(test, unix))]
 #[tokio::test]
 async fn menu_reads_next_login_without_join_or_repair() {
     use std::fs;
@@ -41,9 +41,15 @@ async fn menu_reads_next_login_without_join_or_repair() {
     assert!(!config.join(".rt").exists());
     fs::create_dir(config.join(".rt")).unwrap();
     for (record, expected) in [
+        #[cfg(target_os = "macos")]
         (
             r#"{"enabled":true,"supervisor":"launchd_aqua","projects":[]}"#,
             BootStart::AfterLogin,
+        ),
+        #[cfg(target_os = "linux")]
+        (
+            r#"{"enabled":true,"supervisor":"detached","projects":[]}"#,
+            BootStart::NotStarted,
         ),
         (
             r#"{"enabled":true,"supervisor":"launchd_background","projects":[]}"#,

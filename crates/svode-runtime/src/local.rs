@@ -22,7 +22,6 @@ use crate::{ChannelRegistry, Connection};
 use svode_protocol::{ClientClass, ClientHello, Projection, SUPPORTED_GENERATIONS};
 
 pub mod control;
-#[cfg(any(target_os = "macos", windows))]
 pub mod observation;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod unix;

@@ -1867,9 +1867,9 @@ fn immutable_desktop_selection_pins_current_generation_and_reuses_identical_pend
     let (bin, payload) = machine.desktop("A");
     prepare_image(&layout, &bin, &payload).unwrap();
     let before = svode_install::select_installed_server(&layout).unwrap();
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     let indicator = svode_install::InstalledPeerImage::for_observation(&layout).unwrap();
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     assert_eq!(indicator.indicator_executable(), Some(before.as_path()));
     let selected = layout.active().unwrap();
     assert_eq!(before, selected.server_binary().canonicalize().unwrap());
@@ -1901,7 +1901,7 @@ fn immutable_desktop_selection_pins_current_generation_and_reuses_identical_pend
     assert!(layout.apply_idle_update().unwrap());
     let after = svode_install::select_installed_server(&layout).unwrap();
     assert_ne!(before, after);
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     {
         assert!(indicator.recheck(&layout).is_err());
         let next = svode_install::InstalledPeerImage::for_observation(&layout).unwrap();
@@ -2146,7 +2146,7 @@ fn immutable_desktop_restores_exact_old_image_after_failed_and_interrupted_resta
         );
         assert_eq!(layout.active().unwrap().dir, a.dir);
         assert_image(&layout.active().unwrap(), &files_a, "A");
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
         {
             let restored = svode_install::InstalledPeerImage::for_observation(&layout).unwrap();
             assert_eq!(restored.indicator_executable(), Some(executable.as_path()));
@@ -2415,7 +2415,7 @@ fn immutable_desktop_removal_preserves_accepted_work_then_promotes_exact_standby
     assert_eq!(machine.svode(), "svode D --version\n");
     assert_eq!(layout.active().unwrap().dir, desktop.dir);
     let binary = desktop.server_binary().canonicalize().unwrap();
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     let indicator = svode_install::InstalledPeerImage::for_observation(&layout).unwrap();
     let ServingBundle::Installed(lease) = layout.serving_bundle(&binary, None).unwrap() else {
         panic!("live Desktop");
@@ -2429,7 +2429,7 @@ fn immutable_desktop_removal_preserves_accepted_work_then_promotes_exact_standby
     assert_eq!(layout.standalone().unwrap().dir, standby.dir);
     assert_eq!(payload_marker(&layout), "A");
     assert!(!desktop.dir.exists());
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     {
         assert!(indicator.recheck(&layout).is_err());
         let fallback = svode_install::InstalledPeerImage::for_observation(&layout).unwrap();
@@ -3200,7 +3200,7 @@ fn first_open_immutable_selection_requires_exclusive_lease_and_no_prior_generati
     );
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 #[test]
 fn passive_observation_never_creates_recovers_or_guesses_an_update() {
     use svode_install::ObservationSelection;
