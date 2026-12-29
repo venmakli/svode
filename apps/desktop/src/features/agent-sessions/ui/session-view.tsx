@@ -463,7 +463,6 @@ function SessionBody({
   onOpenAgentSettings?: () => void;
 }) {
   const session = view.session;
-  const refresh=useAgentSessionCatalog(state=>state.load);
 
   if (view.unavailable) {
     return (
@@ -471,14 +470,22 @@ function SessionBody({
         <EmptyHeader>
           <EmptyTitle>{m.sessions_chat_unavailable()}</EmptyTitle>
           <EmptyDescription>
-            {session?.linked?m.sessions_source_unavailable({time:session.linked.confirmedAt?new Date(session.linked.confirmedAt).toLocaleString():"—"}):m.runtime_error_connection_unavailable()}
+            {session?.linked
+              ? m.sessions_source_unavailable({
+                  time: session.linked.confirmedAt
+                    ? new Date(session.linked.confirmedAt).toLocaleString()
+                    : "—",
+                })
+              : view.localSourceUnavailable
+                ? m.sessions_source_unavailable_title()
+                : m.runtime_error_connection_unavailable()}
           </EmptyDescription>
           <Button
             variant="outline"
             size="sm"
-            onClick={view.retryRoutineTarget ?? (() => void refresh({ force: true, activateLinked: true }))}
+            onClick={view.retryUnavailable}
           >
-            {m.sessions_source_retry()}
+            {view.localSourceUnavailable ? m.sessions_action_retry() : m.sessions_source_retry()}
           </Button>
         </EmptyHeader>
       </Empty>

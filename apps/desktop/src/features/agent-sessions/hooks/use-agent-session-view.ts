@@ -1,6 +1,8 @@
 import { useCallback, useEffect, useState } from "react";
 import { isRemoteCopyKey } from "@/platform/runtime/copy-address";
 import { confirmedMissingAgentSessionKeys } from "../model/navigation";
+import { isPendingSessionId } from "../model/pending";
+import { hasCompleteLocalSessionRead } from "../model/session-source";
 import { useSessionRuntime } from "./use-session-runtime";
 import {
   openSessionCwdInExternalTerminal,
@@ -31,7 +33,8 @@ export interface AgentSessionView {
   unavailable: boolean;
   /** Resets the chat if a different owner lists the same Routine session id. */
   routineAdmission?: number;
-  retryRoutineTarget?: () => void;
+  localSourceUnavailable: boolean;
+  retryUnavailable: () => void;
   /** The terminal shown for this session has ended while it was viewed. */
   terminalFinished: boolean;
   /** Focus belongs in the terminal: the user asked to continue there. */
@@ -140,6 +143,8 @@ export function useAgentSessionView(
 ): AgentSessionView {
   const projectPath = useAgentSessionCatalog((state) => state.projectPath);
   const catalog = useAgentSessionCatalog((state) => state.result);
+  const refresh = useAgentSessionCatalog((state) => state.load);
+  const reading = useAgentSessionCatalog((state) => state.loading || state.refreshing);
   const catalogError = useAgentSessionCatalog((state) => state.error);
   const sessions = useAgentSessionCatalog((state) => state.sessions);
   const pendingHandoffs = useAgentSessionCatalog(
@@ -178,7 +183,19 @@ export function useAgentSessionView(
   const reentering = reenteringSessionIds.has(sessionId);
 
   const unresolved = !session && !ptyId;
-  const checking = unresolved && (pending || runtime.pending);
+  const localTarget =
+    !runtime.remote &&
+    !target.routine &&
+    !session?.linked &&
+    !isRemoteCopyKey(target.sessionId) &&
+    !isPendingSessionId(sessionId);
+  const checking = unresolved && (pending || runtime.pending || (localTarget && reading));
+  const localAbsenceUnconfirmed =
+    localTarget && unresolved &&
+    (!runtime.available ||
+      catalogError !== null ||
+      !catalog ||
+      !hasCompleteLocalSessionRead(catalog, sessionId));
   const remoteAbsenceUnconfirmed =
     runtime.remote &&
     (!runtime.available ||
@@ -194,7 +211,9 @@ export function useAgentSessionView(
     Boolean(
       session?.sourceUnavailable || (session?.linked && !runtime.available),
     ) ||
-    (unresolved && !checking && (Boolean(target.routine) || remoteAbsenceUnconfirmed));
+    (unresolved &&
+      !checking &&
+      (Boolean(target.routine) || remoteAbsenceUnconfirmed || localAbsenceUnconfirmed));
 
   const listed = session !== null;
   useEffect(() => {
@@ -249,7 +268,9 @@ export function useAgentSessionView(
     missing: unresolved && !checking && !unavailable,
     unavailable,
     routineAdmission,
-    retryRoutineTarget,
+    localSourceUnavailable: localTarget && runtime.connected,
+    retryUnavailable: retryRoutineTarget ??
+      (() => void refresh({ force: true, activateLinked: !localTarget })),
     terminalFinished,
     focusTerminal,
     agentBusy: Boolean(session && isAgentTurnActive(session)),

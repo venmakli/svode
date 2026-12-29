@@ -117,6 +117,7 @@ if (process.env.SVODE_AGENT_SESSION_PEEK_DOM !== "1") {
   let listed: ListedAgentSession[] = [];
   /** Holds the session lists back, as while a session is being checked. */
   let listGate: Promise<void> | null = null;
+  let readCatalog: (() => unknown) | null = null;
   const commands: string[] = [];
   /** The intent of each opening in the chat, and what the next one answers. */
   const openings: string[] = [];
@@ -183,10 +184,10 @@ if (process.env.SVODE_AGENT_SESSION_PEEK_DOM !== "1") {
         expect(routineRefresh).not.toBeNull();
         return routineRefresh?.(payload);
       }
-      const result = () => ({
+      const result = readCatalog ?? (() => ({
         ...listResult(listed),
         ...(routineRefresh && { owner: routineOwner }),
-      });
+      }));
       return listGate ? listGate.then(result) : result();
     }
     if (command === "agent_sessions_hot_status") {
@@ -1901,6 +1902,100 @@ if (process.env.SVODE_AGENT_SESSION_PEEK_DOM !== "1") {
     },
   );
 
+  for (const main of [false, true]) {
+    peekTest(`a delayed result from another copy cannot settle the ${main ? "main" : "peek"} target`, async () => {
+      const target = { sessionId: "codex:old", launchId: null };
+      const gate = Promise.withResolvers<void>();
+      try {
+        listGate = gate.promise;
+        readCatalog = () => listResult([session({ id: target.sessionId, title: "Other copy" })]);
+        await mountPeek("/other", target, false, main);
+        for (const root of mounted.splice(0)) {
+          await act(async () => root.unmount());
+        }
+        listGate = null;
+        readCatalog = () => ({ ...listResult([]), sources: [] });
+        await mountPeek("/project", target, false, main);
+        await act(async () => gate.resolve());
+        await settle();
+        expect(document.body.textContent).toContain(m.sessions_source_unavailable_title());
+        expect(document.body.textContent).not.toContain("Other copy");
+        expect(document.body.textContent).not.toContain(m.sessions_missing_title());
+      } finally {
+        readCatalog = null;
+        listGate = null;
+        gate.resolve();
+      }
+    });
+
+    peekTest(`local ${main ? "main" : "peek"} waits for its own source and retries without sending`, async () => {
+      const locale = getLocale();
+      const gate = Promise.withResolvers<void>();
+      const key = "codex:previous";
+      const fresh = listResult([]);
+      const report = fresh.sources[0]!;
+      const stale = { ...report, status: "stale" };
+      const other = { ...stale, source: "claude-code" };
+      let failed = 0;
+      commands.length = 0;
+      prompts.length = 0;
+      listed = [];
+      try {
+        await setLocale(main ? "en" : "ru", { reload: false });
+        listGate = gate.promise;
+        readCatalog = () => {
+          failed++;
+          throw new Error("source unavailable");
+        };
+        await mountPeek("/project", { sessionId: key, launchId: null }, false, main);
+        expect(document.querySelector("[data-slot=skeleton]")).not.toBeNull();
+        expect(document.body.textContent).not.toContain(m.sessions_missing_title());
+        listGate = null;
+        await act(async () => gate.resolve());
+        await settle();
+        expect(failed).toBeGreaterThanOrEqual(2);
+        const unavailable = () => {
+          expect(document.body.textContent).toContain(m.sessions_source_unavailable_title());
+          expect(document.body.textContent).not.toContain(m.sessions_missing_title());
+          expect(document.body.textContent).not.toContain(m.runtime_error_connection_unavailable());
+        };
+        unavailable();
+        for (const result of [
+          { ...fresh, cache: { mode: "stale-snapshot" } },
+          { ...fresh, sources: [] },
+          { ...fresh, sources: [stale], status: "partial" },
+          { ...fresh, sources: [{ ...report, readAt: undefined }] },
+          { ...fresh, sources: [{ ...report, counts: { ...report.counts, incompleteCandidates: 1 } }] },
+          { ...fresh, sources: [{ ...report, diagnostics: [{ code: "acp-list-truncated" }] }] },
+          { ...fresh, sourceLists: [{ ...fresh, sources: [] }, fresh] },
+        ]) {
+          readCatalog = () => result;
+          await listAgain([]);
+          unavailable();
+        }
+        readCatalog = () => ({ ...fresh, status: "partial", sources: [report, other] });
+        await listAgain([]);
+        expect(document.body.textContent).toContain(m.sessions_missing_title());
+        readCatalog = () => ({ ...fresh, sources: [] });
+        await listAgain([]);
+        unavailable();
+        readCatalog = () => listResult([
+          session({ id: "codex:canonical", aliasIds: [key], title: "Recovered" }),
+        ]);
+        await click(buttonByText(m.sessions_action_retry()));
+        expect(commands).toContain("agent_sessions_refresh");
+        expect(document.body.textContent).toContain("Recovered");
+        expect(prompts).toEqual([]);
+        expect(commands).not.toContain("agent_sessions_reenter");
+      } finally {
+        readCatalog = null;
+        listGate = null;
+        gate.resolve();
+        await setLocale(locale, { reload: false });
+      }
+    });
+  }
+
   peekTest(
     "a session missing from the catalog says so after a fresh list",
     async () => {
@@ -3196,12 +3291,7 @@ if (process.env.SVODE_AGENT_SESSION_PEEK_DOM !== "1") {
       generatedAt: "2026-09-29T10:00:00Z",
       projectPath: "/project",
       status: "ok",
-      cache: {
-        mode: "fingerprint-hit",
-        hit: true,
-        sourceHits: 1,
-        sourceMisses: 0,
-      },
+      cache: { mode: "current" },
       sessions,
       summary: {
         returnedSessions: sessions.length,
@@ -3210,7 +3300,13 @@ if (process.env.SVODE_AGENT_SESSION_PEEK_DOM !== "1") {
         malformedLines: 0,
         sourceErrors: 0,
       },
-      sources: [],
+      sources: [{
+        source: "codex",
+        status: "ok",
+        readAt: "2026-09-29T10:00:00Z",
+        counts: { incompleteCandidates: 0, unresolvedCandidates: 0 },
+        diagnostics: [],
+      }],
     };
   }
 }

@@ -12,7 +12,7 @@ import {
 import { fakeCatalogApi, listedSession, listResult } from "../model/testing/catalog";
 
 if (process.env.SVODE_SESSION_VIEW_DOM !== "1") {
-  test("Routine target admission and cancellation", () => {
+  test("Session target admission, retry and cancellation", () => {
     const child = spawnSync(process.execPath, ["test", fileURLToPath(import.meta.url)], {
       env: { ...process.env, SVODE_SESSION_VIEW_DOM: "1" },
       encoding: "utf8",
@@ -29,6 +29,47 @@ if (process.env.SVODE_SESSION_VIEW_DOM !== "1") {
   }));
   mock.module("./use-session-runtime", () => ({ useSessionRuntime: () => runtime }));
   const { useAgentSessionView } = await import("./use-agent-session-view");
+
+  test("a local target cannot confirm absence offline or activate linked copies on retry", async () => {
+    const dom = await createTestDom();
+    const api = fakeCatalogApi();
+    const target = { sessionId: "codex:old", launchId: null };
+    const activations: (boolean | undefined)[] = [];
+    api.list = async () => ({
+      ...listResult([]),
+      sources: [{
+        source: "codex", status: "ok", readAt: "2026-12-01T00:00:00Z",
+        counts: {
+          recordsRead: 0, candidates: 0, returnedSessions: 0,
+          incompleteCandidates: 0, unresolvedCandidates: 0,
+        },
+        diagnostics: [],
+      }],
+    });
+    api.refresh = async (_path, activateLinked) => {
+      activations.push(activateLinked);
+      return listResult([listedSession({ id: "codex:new", aliasIds: [target.sessionId] })]);
+    };
+    store = createAgentSessionCatalogStore(api);
+    store.getState().setProject("/project");
+    function Probe() {
+      const view = useAgentSessionView(target);
+      if (view.unavailable) return <button onClick={view.retryUnavailable}>Retry</button>;
+      return view.sessionId;
+    }
+    try {
+      runtime.available = false;
+      await dom.render(<Probe />);
+      expect(dom.document.body.textContent).toBe("Retry");
+      runtime.available = true;
+      await act(async () => { dom.document.querySelector("button")!.click(); });
+      expect(activations).toEqual([false]);
+      expect(dom.document.body.textContent).toBe("codex:new");
+    } finally {
+      runtime.available = true;
+      await dom.dispose();
+    }
+  });
 
   for (const change of [
     "disconnect", "owner", "project", "target", "close", "ordinary session",
