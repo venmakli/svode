@@ -35,7 +35,9 @@ use super::{LocalError, connect, owner::verify_server_instance, server_lease_hel
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
 // Unix waits for the launcher and manager. An installed Windows child may
 // already have bound its pipe while it recovers the saved project inventory.
-const BOOTSTRAP_TIMEOUT: Duration = Duration::from_secs(40);
+pub const BOOTSTRAP_TIMEOUT: Duration = Duration::from_secs(40);
+#[cfg(unix)]
+pub const DESKTOP_BOOTSTRAP_ENV: &str = "SVODE_DESKTOP_BOOTSTRAP";
 // Neither endpoint discovery nor an installation lock proves a ready peer.
 #[cfg(any(windows, test))]
 const WINDOWS_REGISTRATION_TIMEOUT: Duration = Duration::from_secs(12);
@@ -734,8 +736,10 @@ impl LocalControl {
         // only when necessary, and retains the startup connection until it
         // obtains its own socket. Keep the authenticated bootstrap channel
         // alive while connecting the direct client, then retire the helper.
+        let deadline = Instant::now() + BOOTSTRAP_TIMEOUT;
         let mut child = Command::new(executable)
             .arg("stdio-bridge")
+            .env(DESKTOP_BOOTSTRAP_ENV, "1")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .kill_on_drop(true)
@@ -744,32 +748,38 @@ impl LocalControl {
         let output = child.stdout.take().expect("piped bootstrap stdout");
         let input = child.stdin.take().expect("piped bootstrap stdin");
         let mut output = BufReader::new(output);
-        wait_for_ready(&mut output, BOOTSTRAP_TIMEOUT)
-            .await
-            .map_err(ControlError::Bootstrap)?;
-        let bootstrap = timeout(
-            CONNECT_TIMEOUT,
-            ChannelClient::connect(join(output, input), self.hello()),
+        wait_for_ready(
+            &mut output,
+            deadline.saturating_duration_since(Instant::now()),
         )
+        .await
+        .map_err(ControlError::Bootstrap)?;
+        let direct = tokio::time::timeout_at(deadline, async {
+            let bootstrap = timeout(
+                CONNECT_TIMEOUT,
+                ChannelClient::connect(join(output, input), self.hello()),
+            )
+            .await??;
+            self.verify(&bootstrap).await?;
+            let direct = self
+                .join_only()
+                .await?
+                .ok_or(ControlError::OwnerUnavailable)?;
+            if direct.hello().instance_id != bootstrap.hello().instance_id {
+                return Err(ControlError::UnknownOwner);
+            }
+            let direct = running(direct).await?;
+            drop(bootstrap);
+            Ok::<_, ControlError>(direct)
+        })
         .await??;
-        self.verify(&bootstrap).await?;
-        let direct = self
-            .join_only()
-            .await?
-            .ok_or(ControlError::OwnerUnavailable)?;
-        if direct.hello().instance_id != bootstrap.hello().instance_id {
-            return Err(ControlError::UnknownOwner);
-        }
-        let direct = running(direct).await?;
-        drop(bootstrap);
         // The bridge should exit on EOF, but its shutdown cannot affect the
         // already authenticated direct client or the manager-owned server.
-        match timeout(CONNECT_TIMEOUT, child.wait()).await {
-            Ok(result) => {
-                result.map_err(ControlError::Bootstrap)?;
-            }
-            Err(_) => child.kill().await.map_err(ControlError::Bootstrap)?,
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if let Ok(result) = timeout(CONNECT_TIMEOUT.min(remaining), child.wait()).await {
+            result.map_err(ControlError::Bootstrap)?;
         }
+        // kill_on_drop retires a stuck helper without extending the deadline.
         Ok(direct)
     }
 
@@ -1001,6 +1011,24 @@ mod tests {
             },
         )
         .status()
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(start_paused = true)]
+    async fn silent_unix_helper_cannot_extend_bootstrap() {
+        let root = tempfile::tempdir().unwrap();
+        let helper = root.path().join("silent");
+        svode_testkit::write_executable(&helper, "#!/bin/sh\nexec sleep 60\n").unwrap();
+        let control = LocalControl::new(root.path(), "test");
+        let start = Instant::now();
+        assert!(matches!(
+            control.bootstrap(&helper).await,
+            Err(ControlError::Bootstrap(error)) if error.kind() == io::ErrorKind::TimedOut
+        ));
+        assert!(
+            (BOOTSTRAP_TIMEOUT..=BOOTSTRAP_TIMEOUT + Duration::from_millis(10))
+                .contains(&start.elapsed())
+        );
     }
 
     #[tokio::test]

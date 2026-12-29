@@ -14,7 +14,7 @@ async fn launched_owner_can_finish_recovery_before_welcome_on_the_first_socket()
     // The elected owner binds before protected recovery starts accepting clients.
     // Keep its first socket open and hold Welcome past a passive join's budget.
     let connecting = async {
-        let client = join_after_launch(&config).await?;
+        let client = join_after_launch(&config, START_TIMEOUT).await?;
         verify_projects(&client, &host, &[]).await?;
         Ok::<_, Box<dyn std::error::Error>>(client)
     };
@@ -120,7 +120,7 @@ async fn passive_observation_never_restarts_the_real_idle_clock() {
         ));
         let client = tokio::select! {
             result = &mut server => panic!("unexpected early return: {result:?}"),
-            result = join_after_launch(&config) => result.unwrap(),
+            result = join_after_launch(&config, START_TIMEOUT) => result.unwrap(),
         };
         assert!(probe.claim_project(&project).is_err());
         let socket = config.join(".rt/o");
@@ -299,4 +299,126 @@ async fn accept_retries_only_emfile_and_keeps_each_deadline_across_cancellation(
             .unwrap()
             .is_none()
     );
+}
+
+// Run the real bridge in its own process. Only the native job submission is
+// replaced, so this test never registers a launchd job or a systemd unit.
+#[test]
+fn delayed_owner_bridge_child() {
+    if std::env::var_os("SVODE_TEST_LAUNCH_RECEIPT").is_some() {
+        bridge::run(std::iter::empty()).unwrap();
+        // The pipe belongs to the bridge. Do not append a libtest summary
+        // to the frame stream after the client has disconnected.
+        std::process::exit(0);
+    }
+}
+
+#[tokio::test]
+async fn desktop_bootstrap_waits_for_delayed_welcome_and_returns_direct_channel() {
+    use svode_runtime::local::control::LocalControl;
+    use tokio::time::sleep;
+
+    const RECEIPT: &str = "SVODE_TEST_LAUNCH_RECEIPT";
+    let Some(receipt) = std::env::var_os(RECEIPT) else {
+        let home = tempfile::Builder::new()
+            .prefix("sv-d-")
+            .tempdir_in("/tmp")
+            .unwrap();
+        let test = std::env::current_exe().unwrap();
+        let result = timeout(
+            Duration::from_secs(50),
+            tokio::process::Command::new(&test)
+                .arg("desktop_bootstrap_waits_for_delayed_welcome_and_returns_direct_channel")
+                .arg("--nocapture")
+                .env("HOME", home.path())
+                .env("XDG_CONFIG_HOME", home.path().join("config"))
+                .env("XDG_DATA_HOME", home.path().join("data"))
+                .env(device::PRODUCT_IDENTIFIER_ENV, "svode-test-delay")
+                .env(RECEIPT, home.path().join("started"))
+                .env("SVODE_TEST_SERVER", &test)
+                .kill_on_drop(true)
+                .status(),
+        )
+        .await
+        .expect("client process deadline")
+        .unwrap();
+        assert!(result.success());
+        return;
+    };
+    let config = device::config_dir().unwrap();
+    let data = device::data_dir().unwrap();
+    device::create_config_dir(&config).unwrap();
+    device::create_config_dir(&data).unwrap();
+    registry::initialize_new_registry(&config).unwrap();
+    let host = Arc::new(RuntimeHost::open(&config).unwrap());
+    let script = config.join("bridge");
+    svode_testkit::write_executable(
+        &script,
+        r#"#!/bin/sh
+test "$1" = stdio-bridge || exit 1
+exec "$SVODE_TEST_SERVER" delayed_owner_bridge_child --quiet --nocapture
+"#,
+    )
+    .unwrap();
+    let control = LocalControl::new(&config, BUILD);
+    let client = async {
+        let direct = control.start_or_join(&script).await.unwrap();
+        assert_eq!(direct.hello().instance_id, host.identity().instance_id);
+        assert_eq!(
+            status(&direct).await.unwrap().instance_id,
+            host.identity().instance_id
+        );
+    };
+    let owner = async {
+        while !Path::new(&receipt).exists() {
+            sleep(Duration::from_millis(10)).await;
+        }
+        let LocalStart::Serve(listener) = start_or_connect(host.clone()).await.unwrap() else {
+            panic!("unexpected incumbent");
+        };
+        sleep(Duration::from_secs(15)).await;
+        serve(
+            listener,
+            host.clone(),
+            data,
+            foreground_spec(Vec::new()),
+            true,
+            &mut None,
+        )
+        .await
+        .unwrap();
+    };
+    tokio::select! {
+        _ = client => (),
+        _ = owner => panic!("owner left before direct connection"),
+    }
+}
+
+#[tokio::test]
+async fn direct_join_rejects_a_welcome_from_an_unelected_instance() {
+    use svode_runtime::local::control::{ControlError, LocalControl};
+
+    let root = tempfile::tempdir().unwrap();
+    let config = root.path().canonicalize().unwrap();
+    let host = Arc::new(RuntimeHost::open(&config).unwrap());
+    let LocalStart::Serve(listener) = start_or_connect(host.clone()).await.unwrap() else {
+        panic!("unexpected incumbent");
+    };
+    let other = Arc::new(RuntimeHost::open(&config).unwrap());
+    assert_ne!(other.identity().instance_id, host.identity().instance_id);
+    let control = LocalControl::new(&config, BUILD);
+    let (result, _) = tokio::join!(control.join_only(), async {
+        let (stream, caller) = listener.accept().await.unwrap();
+        serve_channel(
+            stream,
+            &other,
+            &caller,
+            &ChannelRegistry::new([]),
+            BUILD,
+            |_, _, _| false,
+            ChannelResources::default(),
+        )
+        .await
+    });
+    assert!(matches!(result, Err(ControlError::UnknownOwner)));
 }

@@ -471,7 +471,7 @@ pub(super) async fn launch(
         .await?;
     let config = runtime.config_dir();
     tokio::time::timeout(START_TIMEOUT, async {
-        let client = super::join_after_launch(config).await?;
+        let client = super::join_after_launch(config, START_TIMEOUT).await?;
         verify_projects(&client, runtime, &[]).await?;
         let running = status(&client).await?;
         if running.guarantees.mode == RuntimeMode::Permanent && !running.stopping {

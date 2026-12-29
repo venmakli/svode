@@ -270,7 +270,7 @@ async fn run_installation(
         }
         Some("start") => {
             let paths = parse_projects(args.skip(1))?;
-            let (client, started) = start(&config, paths).await?;
+            let (client, started) = start(&config, paths, None).await?;
             let report = status(&client).await?;
             // A connection accepted just before a stop might still answer
             // status while its instance closes admission. It is not a join.
@@ -581,11 +581,11 @@ async fn join_with_welcome_timeout(
 }
 
 #[cfg(unix)]
-async fn join_after_launch(config: &Path) -> Result<ChannelClient> {
+async fn join_after_launch(config: &Path, welcome_timeout: Duration) -> Result<ChannelClient> {
     // The manager confirms exec before protected recovery can answer Hello.
-    // Both launch paths bound this loop and verification by one START_TIMEOUT.
+    // The caller bounds this loop and verification by the same deadline.
     loop {
-        if let Some(client) = join_with_welcome_timeout(config, START_TIMEOUT).await? {
+        if let Some(client) = join_with_welcome_timeout(config, welcome_timeout).await? {
             return Ok(client);
         }
         tokio::time::sleep(Duration::from_millis(30)).await;
@@ -609,7 +609,11 @@ async fn prepare_server_start(config: &Path, explicit: bool) -> Result<()> {
 }
 
 #[cfg(unix)]
-async fn start(config: &Path, paths: Vec<PathBuf>) -> Result<(ChannelClient, bool)> {
+async fn start(
+    config: &Path,
+    paths: Vec<PathBuf>,
+    desktop_deadline: Option<tokio::time::Instant>,
+) -> Result<(ChannelClient, bool)> {
     prepare_server_start(config, true).await?;
     let runtime = RuntimeHost::open(config)?;
     let launch_lock = lock_startup(config).await?;
@@ -648,14 +652,21 @@ async fn start(config: &Path, paths: Vec<PathBuf>) -> Result<(ChannelClient, boo
         service::record_opening(&launch_lock, &runtime, &paths)?;
         return Ok((client, true));
     }
-    launch::start(
-        &launch_lock,
-        &runtime.identity().machine.id.to_string(),
-        paths.clone(),
+    let deadline = launch::submit(
+        desktop_deadline,
+        launch::start(
+            &launch_lock,
+            &runtime.identity().machine.id.to_string(),
+            paths.clone(),
+        ),
     )
     .await?;
-    let client = tokio::time::timeout(START_TIMEOUT, async {
-        let client = join_after_launch(config).await?;
+    let client = tokio::time::timeout_at(deadline, async {
+        let client = join_after_launch(
+            config,
+            deadline.saturating_duration_since(tokio::time::Instant::now()),
+        )
+        .await?;
         verify_projects(&client, &runtime, &paths).await?;
         Ok::<_, Box<dyn std::error::Error>>(client)
     })

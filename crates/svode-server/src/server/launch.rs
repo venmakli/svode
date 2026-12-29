@@ -22,6 +22,7 @@ use svode_runtime::lifecycle::{
 };
 use svode_runtime::local::LocalStartup;
 use tokio::process::Command;
+use tokio::time::{Instant, timeout_at};
 
 use super::{LaunchSpec, Result};
 
@@ -50,6 +51,10 @@ pub(super) async fn start(
     installation_id: &str,
     paths: Vec<PathBuf>,
 ) -> Result<()> {
+    #[cfg(test)]
+    if let Some(receipt) = std::env::var_os("SVODE_TEST_LAUNCH_RECEIPT") {
+        return Ok(fs::write(receipt, installation_id)?);
+    }
     let environment = launch_environment();
     let binary = super::update::supervisor_executable(std::env::current_exe()?).await?;
     let directory = lock.directory();
@@ -120,9 +125,31 @@ pub(super) fn replace_file(
     result
 }
 
+// Only scoped over the on-demand manager call. Permanent service commands
+// and ordinary CLI launches keep the short per-command timeout.
+tokio::task_local! {
+    static DESKTOP_DEADLINE: Instant;
+}
+
+pub(super) async fn submit(
+    desktop_deadline: Option<Instant>,
+    manager: impl Future<Output = Result<()>>,
+) -> Result<Instant> {
+    if let Some(deadline) = desktop_deadline {
+        timeout_at(deadline, DESKTOP_DEADLINE.scope(deadline, manager)).await??;
+        Ok(deadline)
+    } else {
+        manager.await?;
+        Ok(Instant::now() + super::START_TIMEOUT)
+    }
+}
+
 async fn run(command: &mut Command) -> Result<Output> {
     command.stdin(Stdio::null()).kill_on_drop(true);
-    Ok(tokio::time::timeout(Duration::from_secs(5), command.output()).await??)
+    let deadline = DESKTOP_DEADLINE
+        .try_with(|deadline| *deadline)
+        .unwrap_or_else(|_| Instant::now() + Duration::from_secs(5));
+    Ok(timeout_at(deadline, command.output()).await??)
 }
 
 fn succeeded(output: Output, action: &str) -> Result<()> {
@@ -135,4 +162,27 @@ fn succeeded(output: Output, action: &str) -> Result<()> {
         .into());
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn only_desktop_shares_the_remaining_budget_across_manager_and_welcome() {
+        use svode_runtime::local::control::BOOTSTRAP_TIMEOUT;
+        let delayed = || async {
+            tokio::time::sleep(Duration::from_secs(31)).await;
+            Ok(())
+        };
+        let deadline = Instant::now() + BOOTSTRAP_TIMEOUT;
+        assert_eq!(submit(Some(deadline), delayed()).await.unwrap(), deadline);
+        assert!(deadline - Instant::now() <= Duration::from_secs(9));
+        let short = submit(None, delayed()).await.unwrap();
+        assert_eq!(short - Instant::now(), super::super::START_TIMEOUT);
+        let deadline = Instant::now() + BOOTSTRAP_TIMEOUT;
+        let stuck = async { run(Command::new("sleep").arg("60")).await.map(|_| ()) };
+        assert!(submit(Some(deadline), stuck).await.is_err());
+        assert!(Instant::now() >= deadline);
+    }
 }

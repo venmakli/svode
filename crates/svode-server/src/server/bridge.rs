@@ -1,6 +1,7 @@
 use std::ffi::OsString;
 
 use svode_core::runtime::device;
+use svode_runtime::local::control::{BOOTSTRAP_TIMEOUT, DESKTOP_BOOTSTRAP_ENV};
 use svode_runtime::ssh_bridge::READY_LINE;
 use tokio::io::{self, AsyncReadExt, AsyncWriteExt};
 
@@ -23,6 +24,11 @@ pub(super) fn run(mut args: impl Iterator<Item = OsString>) -> Result<()> {
 }
 
 async fn relay(join_only: bool) -> Result<()> {
+    // The spawning client enforces the outer limit, including exec and
+    // authentication. SSH and ordinary CLI callers retain their own policy.
+    let deadline = (std::env::var_os(DESKTOP_BOOTSTRAP_ENV).as_deref()
+        == Some(std::ffi::OsStr::new("1")))
+    .then(|| tokio::time::Instant::now() + BOOTSTRAP_TIMEOUT);
     let config = device::config_dir().ok_or("No Svode configuration directory is available")?;
     let mut socket = match connect_existing(&config).await? {
         Some(socket) => socket,
@@ -30,7 +36,7 @@ async fn relay(join_only: bool) -> Result<()> {
             return Err(super::JOIN_ONLY_STOPPED.into());
         }
         None => {
-            let (startup_client, _) = start(&config, Vec::new()).await?;
+            let (startup_client, _) = start(&config, Vec::new(), deadline).await?;
             let socket = connect_existing(&config).await?.ok_or(
                 "The newly started Svode runtime disconnected. Retry the explicit connection.",
             )?;
