@@ -1456,6 +1456,7 @@ async fn exercise_owner_devices() {
         Capability::LocalAutomationHold,
         Capability::LocalMcpActiveContext,
         Capability::RoutineRestartConfirmation,
+        Capability::GitAutoVersion,
         Capability::AgentDelegation,
         Capability::AgentDelegationActivation,
     ];
@@ -1711,6 +1712,7 @@ async fn exercise_process() {
             Capability::LocalAutomationHold,
             Capability::LocalMcpActiveContext,
             Capability::RoutineRestartConfirmation,
+            Capability::GitAutoVersion,
             Capability::AgentDelegation,
             Capability::AgentDelegationActivation,
         ]
