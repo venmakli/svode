@@ -74,6 +74,27 @@ export function agentSessionNavigationIndex(
   return items.findIndex((item) => addressesSession(item.key, session));
 }
 
+export function sessionIdInList(
+  result: AgentSessionsListResult,
+  sessionId: string,
+): string | null {
+  return isRemoteCopyKey(result.projectPath)
+    ? remoteRelatedId(
+        sessionId,
+        result.projectPath,
+        `catalog-session:${result.owner?.participantId}`,
+      )
+    : isRemoteCopyKey(sessionId)
+      ? result.linkedSources?.[0] && result.owner
+        ? remoteRelatedId(
+            sessionId,
+            `svode-remote:${JSON.stringify([result.owner.machineId, result.linkedSources[0].address.projectId])}`,
+            `catalog-session:${result.owner.participantId}`,
+          )
+        : null
+      : sessionId;
+}
+
 /**
  * Session keys whose absence the full list confirms: the list is a fresh
  * read and every source it would come from was read completely. A stale,
@@ -100,21 +121,7 @@ export function confirmedMissingAgentSessionKeys(
     result.sources.every((report) => report.status === "ok");
   return keys.filter((key) => {
     if (key.kind === "session") {
-      const raw = isRemoteCopyKey(result.projectPath)
-        ? remoteRelatedId(
-            key.sessionId,
-            result.projectPath,
-            `catalog-session:${result.owner?.participantId}`,
-          )
-        : isRemoteCopyKey(key.sessionId)
-          ? result.linkedSources?.[0] && result.owner
-            ? remoteRelatedId(
-                key.sessionId,
-                `svode-remote:${JSON.stringify([result.owner.machineId, result.linkedSources[0].address.projectId])}`,
-                `catalog-session:${result.owner.participantId}`,
-              )
-            : null
-          : key.sessionId;
+      const raw = sessionIdInList(result, key.sessionId);
       if (raw === null) return false;
       const source = raw.slice(0, raw.indexOf(":"));
       return (

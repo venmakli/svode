@@ -50,16 +50,14 @@ import {
 import {
   activeAgentSessions,
   agentSessionTerminalFollow,
-  confirmedMissingAgentSessionKeys,
   createAgentSessionCatalogStore,
-  goneAgentSessionKeys,
-  retitledAgentSessionItems,
   startAgentSessionCatalogRefresh,
   type AgentSession,
   type AgentSessionCatalogRefreshEnvironment,
   type AgentSessionCatalogState,
   type AgentSessionTarget,
 } from "../model";
+import { followCatalogNavigation } from "../model/catalog-navigation";
 
 let linkedGroup:
   | { group: LinkedCatalogGroup; projectPath: string; leases: Set<string> }
@@ -243,6 +241,10 @@ export function useAgentSessionCatalogLifecycle(projectPath: string | null) {
   // foreground visibility and the normal catalogue polling cadence.
   useEffect(() => {
     if (!projectPath) return;
+    const navigation = followCatalogNavigation(
+      agentSessionCatalog,
+      getNavigationState,
+    );
     let disposed = false;
     let release: (() => void) | undefined;
     void listenRuntimeSpaceRefresh(projectPath, () => {
@@ -250,6 +252,7 @@ export function useAgentSessionCatalogLifecycle(projectPath: string | null) {
         !disposed &&
         agentSessionCatalog.getState().projectPath === projectPath
       ) {
+        navigation.reconnected();
         void agentSessionCatalog.getState().load();
       }
     })
@@ -262,45 +265,11 @@ export function useAgentSessionCatalogLifecycle(projectPath: string | null) {
           console.warn("Failed to follow runtime session refresh:", error);
       });
     return () => {
+      navigation.stop();
       disposed = true;
       release?.();
     };
   }, [projectPath]);
-
-  // Two full lists in a row that confirm a session is gone remove it from
-  // navigation; a listed session keeps its current title as the last known one.
-  useEffect(() => {
-    let missing: ReadonlySet<string> = new Set();
-    return agentSessionCatalog.subscribe((state, previous) => {
-      if (!state.result || state.projectPath !== previous.projectPath) {
-        missing = new Set();
-        return;
-      }
-      if (state.listedAt === previous.listedAt) return;
-      const navigation = getNavigationState();
-      if (navigation.projectPath !== state.projectPath) return;
-      const items = [...navigation.pinned, ...navigation.kept];
-      const confirmed = goneAgentSessionKeys(
-        missing,
-        (state.result.sourceLists ?? [state.result]).flatMap((result) =>
-          confirmedMissingAgentSessionKeys(
-            result,
-            items.map((item) => item.key),
-          ),
-        ),
-      );
-      missing = confirmed.missing;
-      void navigation.forget(confirmed.gone);
-      for (const item of retitledAgentSessionItems(
-        items,
-        state.result.sessions,
-      )) {
-        navigation.retitle(item).catch((error: unknown) => {
-          console.error("Failed to update a session title:", error);
-        });
-      }
-    });
-  }, []);
 
   // An exited session terminal is no longer live for any consumer.
   useEffect(

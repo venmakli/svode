@@ -47,6 +47,22 @@ jobs:
         working-directory: apps/desktop
         run: bun test tests
 
+  session-navigation-windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v6
+      - uses: oven-sh/setup-bun@v2
+      - run: bun install --frozen-lockfile
+      - run: bun run --cwd apps/desktop paraglide
+      - name: Session catalogue and navigation
+        working-directory: apps/desktop
+        run: >-
+          bun test
+          src/features/agent-sessions/model/catalog-navigation.test.ts
+          src/features/agent-sessions/model/navigation.test.ts
+          src/features/agent-sessions/api/linked-catalog.test.ts
+          src/features/navigation/model/navigation-store.test.ts
+
   protocol:
     runs-on: ubuntu-22.04
     steps:
