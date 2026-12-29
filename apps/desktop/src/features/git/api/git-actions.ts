@@ -44,11 +44,6 @@ export interface GitCommitResult {
   committedPaths: string[];
 }
 
-function retainBranchError(error: unknown, spacePath: string) {
-  const message = gitBranchErrorMessage(error);
-  if (message) useGitStore.getState().setBranchError(spacePath, message);
-}
-
 export interface GitAutoSyncOptions {
   onSyncOutcome?: (outcome: GitSyncOutcome) => void;
 }
@@ -158,6 +153,37 @@ export async function reconcileUnknownGitOutcome(
   ]);
 }
 
+/** A commit result belongs to its caller. Only its original subscription
+ * may update the window or schedule publication from that result. */
+async function runCommit(
+  spacePath: string,
+  execute: () => ReturnType<typeof commitGitFile>,
+): Promise<GitStatus> {
+  const git = useGitStore.getState();
+  const sameChannel = git.captureStatus(spacePath);
+  try {
+    const saved = await execute();
+    const status = toGitStatus(saved);
+    if (!sameChannel()) return status;
+    recordSavedPublication(spacePath, saved);
+    git.applyStatus(spacePath, status);
+    git.setBranchError(spacePath, null);
+    publishAfterCommit(spacePath);
+    return status;
+  } catch (err) {
+    if (!sameChannel()) throw err;
+    console.error("Git commit failed:", err);
+    if (err instanceof RuntimeOutcomeUnknownError) {
+      await reconcileUnknownGitOutcome(spacePath, sameChannel);
+    } else {
+      const message = gitBranchErrorMessage(err);
+      if (message) git.setBranchError(spacePath, message);
+      await refreshGitStatus(spacePath);
+    }
+    throw err;
+  }
+}
+
 /**
  * Stage one file, commit, then auto-sync if enabled.
  * Triggered by ⌘S after the editor wrote the file to disk.
@@ -169,34 +195,15 @@ export async function commitFileAndMaybeSync(
   filePath: string,
   projectPath?: string,
 ): Promise<GitCommitResult | null> {
-  const sameChannel = useGitStore.getState().captureStatus(spacePath);
-  let result: GitCommitResult;
-  try {
-    const saved = await commitGitFile({
-      projectPath,
-      spacePath,
-      filePath,
-    });
-    recordSavedPublication(spacePath, saved);
-    const status = toGitStatus(saved);
-    if (sameChannel()) useGitStore.getState().applyStatus(spacePath, status);
-    result = {
-      status,
-      committedPaths: status.files.some((file) => file.path === filePath)
-        ? []
-        : [filePath],
-    };
-  } catch (err) {
-    console.error("git_commit_file failed:", err);
-    retainBranchError(err, spacePath);
-    if (err instanceof RuntimeOutcomeUnknownError)
-      await reconcileUnknownGitOutcome(spacePath, sameChannel);
-    else if (sameChannel()) await refreshGitStatus(spacePath);
-    throw err;
-  }
-  useGitStore.getState().setBranchError(spacePath, null);
-  publishAfterCommit(spacePath);
-  return result;
+  const status = await runCommit(spacePath, () =>
+    commitGitFile({ projectPath, spacePath, filePath }),
+  );
+  return {
+    status,
+    committedPaths: status.files.some((file) => file.path === filePath)
+      ? []
+      : [filePath],
+  };
 }
 
 /**
@@ -209,40 +216,20 @@ export async function commitAllSpace(
   spacePath: string,
   projectPath?: string,
 ): Promise<GitCommitResult | null> {
-  const sameChannel = useGitStore.getState().captureStatus(spacePath);
   const previousDirtyPaths =
     useGitStore
       .getState()
       .statuses[spacePath]?.files.map((file) => file.path) ?? [];
-  let result: GitCommitResult;
-  try {
-    const saved = await commitGitAll({
-      projectPath,
-      spacePath,
-    });
-    recordSavedPublication(spacePath, saved);
-    const status = toGitStatus(saved);
-    if (sameChannel()) useGitStore.getState().applyStatus(spacePath, status);
-    const stillDirty = new Set(
-      status.files.map((file) => normalizeGitStatusPath(file.path)),
-    );
-    result = {
-      status,
-      committedPaths: previousDirtyPaths.filter(
-        (path) => !stillDirty.has(path),
-      ),
-    };
-  } catch (err) {
-    console.error("git_commit_all failed:", err);
-    retainBranchError(err, spacePath);
-    if (err instanceof RuntimeOutcomeUnknownError)
-      await reconcileUnknownGitOutcome(spacePath, sameChannel);
-    else if (sameChannel()) await refreshGitStatus(spacePath);
-    throw err;
-  }
-  useGitStore.getState().setBranchError(spacePath, null);
-  publishAfterCommit(spacePath);
-  return result;
+  const status = await runCommit(spacePath, () =>
+    commitGitAll({ projectPath, spacePath }),
+  );
+  const stillDirty = new Set(
+    status.files.map((file) => normalizeGitStatusPath(file.path)),
+  );
+  return {
+    status,
+    committedPaths: previousDirtyPaths.filter((path) => !stillDirty.has(path)),
+  };
 }
 
 export async function commitPathsAndMaybeSync(
@@ -254,41 +241,22 @@ export async function commitPathsAndMaybeSync(
   if (targetPaths.length === 0) return null;
 
   const targets = new Set(targetPaths);
-  const sameChannel = useGitStore.getState().captureStatus(spacePath);
   const previousDirtyPaths =
     useGitStore
       .getState()
       .statuses[spacePath]?.files.map((file) => file.path)
       .filter((path) => targets.has(normalizeGitStatusPath(path))) ?? [];
-  let result: GitCommitResult;
-  try {
-    const saved = await commitGitPaths({
-      projectPath,
-      spacePath,
-      filePaths: targetPaths,
-    });
-    recordSavedPublication(spacePath, saved);
-    const status = toGitStatus(saved);
-    if (sameChannel()) useGitStore.getState().applyStatus(spacePath, status);
-    const stillDirty = new Set(status.files.map((file) => file.path));
-    result = {
-      status,
-      committedPaths: uniqueGitStatusPaths([
-        ...previousDirtyPaths,
-        ...targetPaths,
-      ]).filter((path) => !stillDirty.has(path)),
-    };
-  } catch (err) {
-    console.error("git_commit_paths failed:", err);
-    retainBranchError(err, spacePath);
-    if (err instanceof RuntimeOutcomeUnknownError)
-      await reconcileUnknownGitOutcome(spacePath, sameChannel);
-    else if (sameChannel()) await refreshGitStatus(spacePath);
-    throw err;
-  }
-  useGitStore.getState().setBranchError(spacePath, null);
-  publishAfterCommit(spacePath);
-  return result;
+  const status = await runCommit(spacePath, () =>
+    commitGitPaths({ projectPath, spacePath, filePaths: targetPaths }),
+  );
+  const stillDirty = new Set(status.files.map((file) => file.path));
+  return {
+    status,
+    committedPaths: uniqueGitStatusPaths([
+      ...previousDirtyPaths,
+      ...targetPaths,
+    ]).filter((path) => !stillDirty.has(path)),
+  };
 }
 
 export async function commitSaveScopeAndMaybeSync(

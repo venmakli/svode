@@ -6,7 +6,12 @@ import {
 } from "@/platform/native/testing";
 import { createTestDom } from "@/shared/testing/dom";
 import { useGitStore, useSpacesPublicationStore } from "../model";
-import { syncSpace } from "./git-actions";
+import {
+  commitAllSpace,
+  commitFileAndMaybeSync,
+  commitPathsAndMaybeSync,
+  syncSpace,
+} from "./git-actions";
 import { listenGitOperationOutcomes } from "./git-operation-events";
 import { publishBlockedSpaces } from "./git-spaces-publication-actions";
 import { retainGitStatus } from "./git-status-actions";
@@ -81,6 +86,63 @@ async function setup(
       await dom.dispose();
     },
   };
+}
+
+for (const failure of [false, true]) {
+  test(`late save ${failure ? "error" : "success"} reaches its caller without changing the new channel`, async () => {
+    const path = "/df425-project/child";
+    const result = Promise.withResolvers<unknown>();
+    const f = await setup(path, {
+      git_commit_file: result.promise,
+      git_commit_all: result.promise,
+      git_commit_paths: result.promise,
+      git_sync_trigger: Promise.resolve(null),
+    });
+    try {
+      state().applyStatus(path, {
+        ...status(path, 0),
+        hasStaged: true,
+        totalFiles: 1,
+        files: [{ path: "Diary.md", state: "modified" }],
+      });
+      const saves = [
+        commitFileAndMaybeSync(path, "Diary.md"),
+        commitAllSpace(path),
+        commitPathsAndMaybeSync(path, ["Diary.md"]),
+      ];
+      await f.refresh();
+      state().setPublication(path, {
+        childHead: "new",
+        child: "published",
+        parent: {
+          repository: "/df425-project",
+          pointer: "pending",
+          error: { kind: "repository_access_denied" },
+        },
+      });
+      state().setBranchError(path, "new branch error");
+      const publication = state().publications[path];
+      const rejected = { kind: "git_branch_blocked", reason: "missing_branch" };
+      if (failure) result.reject(rejected);
+      else result.resolve(status(path, 9));
+      for (const response of await Promise.allSettled(saves)) {
+        if (failure)
+          expect(response).toEqual({ status: "rejected", reason: rejected });
+        else
+          expect(response).toEqual({
+            status: "fulfilled",
+            value: { status: status(path, 9), committedPaths: ["Diary.md"] },
+          });
+      }
+      expect(state().publications[path]).toBe(publication);
+      expect(state().branchError[path]).toBe("new branch error");
+      expect(state().statuses[path].ahead).toBe(0);
+      expect(f.calls).not.toContain("git_sync_trigger");
+      expect(f.calls.filter((call) => call === "git_status")).toHaveLength(2);
+    } finally {
+      await f.dispose();
+    }
+  });
 }
 
 test("a missed sync completion neither swallows future outcomes nor keeps the repository busy", async () => {
