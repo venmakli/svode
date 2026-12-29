@@ -47,7 +47,15 @@ interface GitState {
     publication: GitPublicationStatus | null,
   ) => void;
   statuses: Record<string, GitStatus>;
+  /** The previous file list is unconfirmed until a new snapshot arrives. */
+  statusPending: Record<string, boolean>;
   statusErrors: Record<string, GitStatusFailure>;
+  captureStatus: (path: string) => () => boolean;
+  invalidateStatus: (
+    path: string,
+    reason: "refresh" | "unavailable" | "changed",
+    project?: string,
+  ) => void;
   syncing: Record<string, boolean>;
   backendSyncing: Record<string, boolean>;
   updateBackendSyncing: (path: string, active: boolean) => void;
@@ -64,7 +72,7 @@ interface GitState {
   remoteError: Record<string, string>;
   remoteChecked: Record<string, boolean>;
   remoteStatuses: Record<string, GitStatus>;
-  applyRemoteStatus: (path: string, status: GitStatus) => void;
+  applyRemoteStatus: (path: string, status: GitStatus, includeFiles?: boolean) => void;
   refreshRemoteStatus: (
     path: string,
     load: () => Promise<GitStatus>,
@@ -112,6 +120,8 @@ export const useGitStore = create<GitState>((set, get) => {
   let remoteVersion = 0;
   let publicationVersion = 0;
   const refreshVersions: Record<string, number> = {};
+  const statusEpochs: Record<string, number> = {};
+  const statusProjects: Record<string, string> = {};
   const remoteVersions: Record<string, number> = {};
   const publicationVersions: Record<string, number> = {};
   const backendRequests: Record<string, number> = {};
@@ -143,7 +153,35 @@ export const useGitStore = create<GitState>((set, get) => {
       });
     },
     statuses: {},
+    statusPending: {},
     statusErrors: {},
+    captureStatus: (path) => {
+      const epoch = statusEpochs[path];
+      return () => epoch === statusEpochs[path];
+    },
+    invalidateStatus: (path, reason, project) => {
+      // Invalidate immediately, even when the next read waits for a
+      // subscription, a debounce or an older request to finish.
+      refreshVersions[path] = (refreshVersions[path] ?? 0) + 1;
+      if (reason === "changed") return;
+      statusEpochs[path] = (statusEpochs[path] ?? 0) + 1;
+      const previous = statusProjects[path];
+      if (project) statusProjects[path] = project;
+      set((s) => ({
+        statuses:
+          project && previous && project !== previous
+            ? withoutPath(s.statuses, path)
+            : s.statuses,
+        statusPending:
+          reason === "refresh"
+            ? { ...s.statusPending, [path]: true }
+            : withoutPath(s.statusPending, path),
+        statusErrors:
+          reason === "unavailable"
+            ? { ...s.statusErrors, [path]: { kind: "unavailable" } }
+            : withoutPath(s.statusErrors, path),
+      }));
+    },
     syncing: {},
     backendSyncing: {},
     updateBackendSyncing: (path, active) => {
@@ -211,11 +249,12 @@ export const useGitStore = create<GitState>((set, get) => {
       };
     },
 
-    applyRemoteStatus: (path, status) => {
+    applyRemoteStatus: (path, status, includeFiles = true) => {
       const repository =
         status.repository ?? get().statuses[path]?.repository ?? path;
       remoteVersions[repository] = ++remoteVersion;
-      get().applyStatus(path, status);
+      if (includeFiles && !get().statusPending[path] && !get().statusErrors[path])
+        get().applyStatus(path, status);
       get().setRemoteError(path, null);
       set((s) => ({
         remoteChecked: { ...s.remoteChecked, [repository]: true },
@@ -224,6 +263,7 @@ export const useGitStore = create<GitState>((set, get) => {
     },
 
     refreshRemoteStatus: async (path, load, message, local) => {
+      const sameChannel = get().captureStatus(path);
       const repository = get().statuses[path]?.repository ?? path;
       const version = ++remoteVersion;
       remoteVersions[repository] = version;
@@ -231,21 +271,29 @@ export const useGitStore = create<GitState>((set, get) => {
       // A newer repository outcome still wins over that display-path request.
       const pathVersion = remoteVersions[path];
       const current = (resolved: string) =>
+        sameChannel() &&
         remoteVersions[path] === pathVersion &&
         remoteVersions[repository] === version &&
         (remoteVersions[resolved] ?? 0) <= version;
-      const statusVersion = refreshVersions[path];
+      let statusVersion = refreshVersions[path];
       try {
         let status = await load();
         if (
           current(status.repository ?? repository) &&
           refreshVersions[path] !== statusVersion
-        )
+        ) {
+          statusVersion = refreshVersions[path];
           status = await local();
+        }
         const resolved = status.repository ?? repository;
         if (current(resolved)) {
           remoteVersions[resolved] = version;
-          get().applyStatus(path, status);
+          if (
+            refreshVersions[path] === statusVersion &&
+            !get().statusPending[path] &&
+            !get().statusErrors[path]
+          )
+            get().applyStatus(path, status);
           get().setRemoteError(path, null);
           set((s) => ({
             remoteChecked: { ...s.remoteChecked, [resolved]: true },
@@ -267,6 +315,7 @@ export const useGitStore = create<GitState>((set, get) => {
       refreshVersions[spacePath] = (refreshVersions[spacePath] ?? 0) + 1;
       set((s) => ({
         statuses: { ...s.statuses, [spacePath]: status },
+        statusPending: withoutPath(s.statusPending, spacePath),
         statusErrors: withoutPath(s.statusErrors, spacePath),
         publications: repositoryState(
           s.publications,
@@ -322,17 +371,19 @@ export const useGitStore = create<GitState>((set, get) => {
       } catch (err) {
         if (refreshVersions[spacePath] === version) {
           set((s) => ({
+            statusPending: withoutPath(s.statusPending, spacePath),
             statusErrors: { ...s.statusErrors, [spacePath]: failure(err) },
           }));
+          console.debug("git_status failed for", spacePath, err);
         }
-        // Space may not have git initialized yet — leave previous status alone
-        console.debug("git_status failed for", spacePath, err);
       }
     },
 
     clear: (spacePath) =>
       set((s) => {
         refreshVersions[spacePath] = (refreshVersions[spacePath] ?? 0) + 1;
+        statusEpochs[spacePath] = (statusEpochs[spacePath] ?? 0) + 1;
+        delete statusProjects[spacePath];
         remoteVersions[spacePath] = ++remoteVersion;
         publicationVersions[spacePath] = ++publicationVersion;
         delete syncRequests[spacePath];
@@ -362,6 +413,7 @@ export const useGitStore = create<GitState>((set, get) => {
           lastSynced,
           publications,
           statuses,
+          statusPending: withoutPath(s.statusPending, spacePath),
           statusErrors,
           syncing,
           backendSyncing,

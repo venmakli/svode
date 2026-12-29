@@ -14,13 +14,15 @@ import { recordPublicationStop, recordSyncStop } from "./git-sync-stop-actions";
 type GitOperationEvent = Parameters<
   Parameters<typeof listenGitSyncState>[1]
 >[0];
+type StatusDelivery = "all" | "counters" | "ignore";
 
 export function listenGitOperationOutcomes(
   projectPath: string,
   onStop: () => void,
 ) {
-  const foreground = new Map<string, number>();
-  const background = new Map<string, number>();
+  type Activity = { count: number; sameChannel: () => boolean };
+  const foreground = new Map<string, Activity>();
+  const background = new Map<string, Activity>();
   let retained = true;
   let unlisten: (() => void) | undefined;
   const stopIfIdle = () => {
@@ -31,16 +33,31 @@ export function listenGitOperationOutcomes(
   };
   const ready = listenGitSyncState(projectPath, (event) => {
     const pending = event.background ? background : foreground;
-    const count = pending.get(event.repository) ?? 0;
+    const activity = pending.get(event.repository);
+    const count = activity?.count ?? 0;
     if (!retained && (event.active || count === 0)) return;
 
-    if (event.active) pending.set(event.repository, count + 1);
-    else if (count > 1) pending.set(event.repository, count - 1);
+    if (event.active)
+      pending.set(event.repository, {
+        count: count + 1,
+        sameChannel:
+          activity?.sameChannel ??
+          useGitStore.getState().captureStatus(event.repository),
+      });
+    else if (activity && count > 1) activity.count--;
     else pending.delete(event.repository);
 
-    // Outcomes that started before this subscription can still refresh the
-    // view. Only balance activity that this subscription observed.
-    recordGitOperationOutcome(event, event.active || count > 0);
+    // An outcome without its start may update the counters. Its file list
+    // cannot be attributed to the current subscription.
+    recordGitOperationOutcome(
+      event,
+      event.active || count > 0,
+      !retained || (activity && !activity.sameChannel())
+        ? "ignore"
+        : activity
+          ? "all"
+          : "counters",
+    );
     stopIfIdle();
   }).then(
     (stop) => {
@@ -68,6 +85,7 @@ export function listenGitOperationOutcomes(
 export function recordGitOperationOutcome(
   event: GitOperationEvent,
   trackActivity = true,
+  delivery: StatusDelivery = "all",
 ) {
   const git = useGitStore.getState();
   const path = event.repository;
@@ -82,7 +100,7 @@ export function recordGitOperationOutcome(
     git.setBranchError(path, null);
     return;
   }
-  recordGitSyncResult(path, event.report, event.error);
+  recordGitSyncResult(path, event.report, event.error, delivery);
 }
 
 /** Record a finished sync of `path` from its report or error. */
@@ -90,6 +108,7 @@ export function recordGitSyncResult(
   path: string,
   report: SyncResultDto | null | undefined,
   error: unknown,
+  delivery: StatusDelivery = "all",
 ) {
   const git = useGitStore.getState();
   if (error) {
@@ -109,8 +128,16 @@ export function recordGitSyncResult(
   const outcome = toSyncResult(report);
   recordSyncPublication(path, outcome);
   recordSyncStop(path, outcome);
-  if (report.type === "success" && report.remoteStatus) {
-    git.applyRemoteStatus(path, toGitStatus(report.remoteStatus));
+  if (
+    report.type === "success" &&
+    report.remoteStatus &&
+    delivery !== "ignore"
+  ) {
+    git.applyRemoteStatus(
+      path,
+      toGitStatus(report.remoteStatus),
+      delivery === "all",
+    );
   }
   if (outcome.type === "AuthRequired") git.setSyncError(path, "auth");
 }

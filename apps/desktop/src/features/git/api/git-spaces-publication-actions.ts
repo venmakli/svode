@@ -49,6 +49,11 @@ export async function publishBlockedSpaces(
   spaces: readonly { path: string; spacePath: string }[],
 ): Promise<GitSpacesPublicationOutcome> {
   const project = block.project;
+  const sameChannel = useGitStore.getState().captureStatus(project);
+  const children = spaces.map(({ spacePath }) => ({
+    path: spacePath,
+    current: useGitStore.getState().captureStatus(spacePath),
+  }));
   const runs = useSpacesPublicationStore.getState();
   const previous = runForBlock(runs.runs[project], block);
   // Spaces published by an earlier run of this list stay published.
@@ -96,11 +101,12 @@ export async function publishBlockedSpaces(
   } catch (error) {
     update((run) => ({ ...run, running: false, steps: settled(run.steps) }));
     if (error instanceof RuntimeOutcomeUnknownError) {
-      await Promise.allSettled(
-        [project, ...spaces.map((space) => space.spacePath)].map(
-          reconcileUnknownGitOutcome,
+      await Promise.allSettled([
+        reconcileUnknownGitOutcome(project, sameChannel),
+        ...children.map(({ path, current }) =>
+          reconcileUnknownGitOutcome(path, () => sameChannel() && current()),
         ),
-      );
+      ]);
       return {
         published: 0,
         total: spaces.length,
@@ -108,7 +114,7 @@ export async function publishBlockedSpaces(
       };
     }
     // The proof of the project itself refused; nothing was published.
-    recordProjectResult(project, undefined, error);
+    recordProjectResult(project, undefined, error, sameChannel());
     return { published: 0, total: 0, project: failedOutcome(error) };
   } finally {
     unlisten?.();
@@ -132,7 +138,7 @@ export async function publishBlockedSpaces(
   }));
   if (!synced) return { published, total, project: null };
 
-  recordProjectResult(project, dto.project, dto.projectError);
+  recordProjectResult(project, dto.project, dto.projectError, sameChannel());
   const outcome = dto.project
     ? toSyncResult(dto.project)
     : failedOutcome(dto.projectError);
@@ -191,13 +197,14 @@ function recordProjectResult(
   project: string,
   report: SyncResultDto | undefined,
   error: unknown,
+  acceptStatus: boolean,
 ) {
   const git = useGitStore.getState();
   git.setSyncError(project, null);
   git.setPublicationBlock(project, null);
   git.setBranchError(project, null);
-  recordGitSyncResult(project, report, error);
-  if (report?.type === "success" && !report.remoteStatus)
+  recordGitSyncResult(project, report, error, acceptStatus ? "all" : "ignore");
+  if (report?.type === "success" && !report.remoteStatus && acceptStatus)
     void refreshGitRemoteStatus(project).catch(() => {});
 }
 

@@ -79,17 +79,18 @@ function currentStop(path: string): GitSyncStop | undefined {
  * state before the merge, and the incoming changes show as incoming again.
  */
 export async function abortGitSyncMerge(path: string): Promise<void> {
+  const sameChannel = useGitStore.getState().captureStatus(path);
   try {
-    applyAborted(path, toGitStatus(await abortGitMerge(path)));
+    applyAborted(path, toGitStatus(await abortGitMerge(path)), sameChannel());
   } catch (error) {
     if (error instanceof RuntimeOutcomeUnknownError)
       await Promise.allSettled([
-        refreshGitStatus(path),
+        sameChannel() && refreshGitStatus(path),
         refreshGitSyncStop(path),
       ]);
     throw error;
   }
-  await refreshGitRemoteStatus(path).catch(() => {});
+  if (sameChannel()) await refreshGitRemoteStatus(path).catch(() => {});
 }
 
 /**
@@ -101,24 +102,26 @@ export async function abortGitOperationStop(
   path: string,
   expectedHead: string | null,
 ): Promise<void> {
+  const sameChannel = useGitStore.getState().captureStatus(path);
   try {
     applyAborted(
       path,
       toGitStatus(await abortGitOperation(path, expectedHead)),
+      sameChannel(),
     );
   } catch (error) {
     if (error instanceof RuntimeOutcomeUnknownError)
       await Promise.allSettled([
-        refreshGitStatus(path),
+        sameChannel() && refreshGitStatus(path),
         refreshGitSyncStop(path),
       ]);
     throw error;
   }
-  await refreshGitRemoteStatus(path).catch(() => {});
+  if (sameChannel()) await refreshGitRemoteStatus(path).catch(() => {});
 }
 
-function applyAborted(path: string, status: GitStatus) {
+function applyAborted(path: string, status: GitStatus, sameChannel: boolean) {
   const git = useGitStore.getState();
-  git.applyStatus(path, status);
+  if (sameChannel) git.applyStatus(path, status);
   git.setSyncStop(path, null);
 }

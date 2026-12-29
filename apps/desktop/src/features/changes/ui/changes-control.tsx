@@ -84,10 +84,6 @@ function ScopeChangesControl({
       : read && !statusError && !incomplete
         ? m.changes_scope_clean_label({ name: target.name })
         : m.changes_scope_title({ name: target.name });
-  useEffect(() => {
-    void refreshGitStatus(target.spacePath);
-  }, [target.spacePath]);
-
   return (
     <Sheet open={open} onOpenChange={setOpen}>
       <Tooltip>
@@ -138,8 +134,8 @@ export function ChangesWindow({
   repairOnly?: boolean;
 }) {
   useEffect(() => {
-    if (open) void refreshGitStatus(target.spacePath);
-  }, [open, target.spacePath]);
+    if (open && repairOnly) void refreshGitStatus(target.spacePath);
+  }, [open, repairOnly, target.spacePath]);
   return (
     <Sheet open={open} onOpenChange={onOpenChange}>
       <ChangesSheetContent
@@ -179,7 +175,7 @@ function ChangesSheetContent({
     () => resolveInspectionScope({ kind, sourceShape, spacePath, path }),
     [kind, sourceShape, spacePath, path],
   );
-  const area = useSessionArea(target, false);
+  const area = useSessionArea(target, open && !repairOnly);
   const paths = area ? sessionAreaPaths(area) : inspectionPaths(scope, status);
   const dirty = paths.length > 0;
   const statusError = useGitStore(

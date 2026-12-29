@@ -72,21 +72,20 @@ export async function runSync(
 ): Promise<GitSyncOutcome> {
   const git = useGitStore.getState();
   const request = git.beginSync(spacePath, indicate);
+  const sameChannel = git.captureStatus(spacePath);
   try {
     const dto = await execute();
     const result = toSyncResult(dto);
     if (!request.current()) return result;
-    if (dto.type === "success" && dto.remoteStatus) {
+    if (dto.type === "success" && dto.remoteStatus && sameChannel()) {
       git.applyRemoteStatus(spacePath, toGitStatus(dto.remoteStatus));
     }
     recordSyncPublication(spacePath, result);
     recordSyncStop(spacePath, result);
     switch (result.type) {
       case "Success":
-        if (dto.type === "success" && !dto.remoteStatus) {
+        if (dto.type === "success" && !dto.remoteStatus && sameChannel()) {
           void refreshGitRemoteStatus(spacePath).catch(() => {});
-        }
-        if (dto.type === "success" && !dto.remoteStatus) {
           await refreshGitStatus(spacePath).catch(() => {});
         }
         return result;
@@ -95,7 +94,7 @@ export async function runSync(
         return result;
       case "Conflict":
       case "UnmergedFiles":
-        await refreshGitStatus(spacePath);
+        if (sameChannel()) await refreshGitStatus(spacePath);
         return result;
       case "OperationInProgress":
       case "IncomingConflict":
@@ -105,10 +104,11 @@ export async function runSync(
         return result;
       case "IntegrationAfterTurn":
         // Fetched only: the counters show the incoming changes.
-        void refreshGitRemoteStatus(spacePath).catch(() => {});
+        if (sameChannel())
+          void refreshGitRemoteStatus(spacePath).catch(() => {});
         return result;
       case "Resolved":
-        await refreshGitStatus(spacePath);
+        if (sameChannel()) await refreshGitStatus(spacePath);
         return result;
       case "AuthRequired":
         git.setSyncError(spacePath, "auth");
@@ -116,7 +116,7 @@ export async function runSync(
     }
   } catch (err) {
     if (err instanceof RuntimeOutcomeUnknownError) {
-      await reconcileUnknownGitOutcome(spacePath);
+      await reconcileUnknownGitOutcome(spacePath, sameChannel);
       if (request.current()) git.setSyncError(spacePath, err.message);
       return { type: "Unknown", message: err.message };
     }
@@ -142,14 +142,19 @@ export async function runSync(
 
 /** A lost reply is not proof of failure. Read host evidence only; never
  * repeat sync, push, resolution or an accepted commit implicitly. */
-export async function reconcileUnknownGitOutcome(path: string) {
+export async function reconcileUnknownGitOutcome(
+  path: string,
+  sameChannel = useGitStore.getState().captureStatus(path),
+) {
   await Promise.allSettled([
-    refreshGitStatus(path),
+    sameChannel() && refreshGitStatus(path),
     refreshGitSyncStop(path),
     refreshGitPublication(path),
-    getPlatformGitStatus(path, true).then((dto) =>
-      useGitStore.getState().applyRemoteStatus(path, toGitStatus(dto)),
-    ),
+    sameChannel() &&
+      getPlatformGitStatus(path, true).then((dto) => {
+        if (sameChannel())
+          useGitStore.getState().applyRemoteStatus(path, toGitStatus(dto));
+      }),
   ]);
 }
 
@@ -164,6 +169,7 @@ export async function commitFileAndMaybeSync(
   filePath: string,
   projectPath?: string,
 ): Promise<GitCommitResult | null> {
+  const sameChannel = useGitStore.getState().captureStatus(spacePath);
   let result: GitCommitResult;
   try {
     const saved = await commitGitFile({
@@ -173,7 +179,7 @@ export async function commitFileAndMaybeSync(
     });
     recordSavedPublication(spacePath, saved);
     const status = toGitStatus(saved);
-    useGitStore.getState().applyStatus(spacePath, status);
+    if (sameChannel()) useGitStore.getState().applyStatus(spacePath, status);
     result = {
       status,
       committedPaths: status.files.some((file) => file.path === filePath)
@@ -184,8 +190,8 @@ export async function commitFileAndMaybeSync(
     console.error("git_commit_file failed:", err);
     retainBranchError(err, spacePath);
     if (err instanceof RuntimeOutcomeUnknownError)
-      await reconcileUnknownGitOutcome(spacePath);
-    else await refreshGitStatus(spacePath);
+      await reconcileUnknownGitOutcome(spacePath, sameChannel);
+    else if (sameChannel()) await refreshGitStatus(spacePath);
     throw err;
   }
   useGitStore.getState().setBranchError(spacePath, null);
@@ -203,6 +209,7 @@ export async function commitAllSpace(
   spacePath: string,
   projectPath?: string,
 ): Promise<GitCommitResult | null> {
+  const sameChannel = useGitStore.getState().captureStatus(spacePath);
   const previousDirtyPaths =
     useGitStore
       .getState()
@@ -215,7 +222,7 @@ export async function commitAllSpace(
     });
     recordSavedPublication(spacePath, saved);
     const status = toGitStatus(saved);
-    useGitStore.getState().applyStatus(spacePath, status);
+    if (sameChannel()) useGitStore.getState().applyStatus(spacePath, status);
     const stillDirty = new Set(
       status.files.map((file) => normalizeGitStatusPath(file.path)),
     );
@@ -229,8 +236,8 @@ export async function commitAllSpace(
     console.error("git_commit_all failed:", err);
     retainBranchError(err, spacePath);
     if (err instanceof RuntimeOutcomeUnknownError)
-      await reconcileUnknownGitOutcome(spacePath);
-    else await refreshGitStatus(spacePath);
+      await reconcileUnknownGitOutcome(spacePath, sameChannel);
+    else if (sameChannel()) await refreshGitStatus(spacePath);
     throw err;
   }
   useGitStore.getState().setBranchError(spacePath, null);
@@ -247,6 +254,7 @@ export async function commitPathsAndMaybeSync(
   if (targetPaths.length === 0) return null;
 
   const targets = new Set(targetPaths);
+  const sameChannel = useGitStore.getState().captureStatus(spacePath);
   const previousDirtyPaths =
     useGitStore
       .getState()
@@ -261,7 +269,7 @@ export async function commitPathsAndMaybeSync(
     });
     recordSavedPublication(spacePath, saved);
     const status = toGitStatus(saved);
-    useGitStore.getState().applyStatus(spacePath, status);
+    if (sameChannel()) useGitStore.getState().applyStatus(spacePath, status);
     const stillDirty = new Set(status.files.map((file) => file.path));
     result = {
       status,
@@ -274,8 +282,8 @@ export async function commitPathsAndMaybeSync(
     console.error("git_commit_paths failed:", err);
     retainBranchError(err, spacePath);
     if (err instanceof RuntimeOutcomeUnknownError)
-      await reconcileUnknownGitOutcome(spacePath);
-    else await refreshGitStatus(spacePath);
+      await reconcileUnknownGitOutcome(spacePath, sameChannel);
+    else if (sameChannel()) await refreshGitStatus(spacePath);
     throw err;
   }
   useGitStore.getState().setBranchError(spacePath, null);

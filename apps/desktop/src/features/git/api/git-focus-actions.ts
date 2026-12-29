@@ -23,9 +23,10 @@ export async function syncGitOnActiveSpaceOpen(
 export async function refreshGitOnWindowFocus(
   spacePath: string,
 ): Promise<void> {
+  const sameChannel = useGitStore.getState().captureStatus(spacePath);
   try {
     const status = await triggerGitSync({ spacePath, trigger: "focused" });
-    if (status)
+    if (status && sameChannel())
       useGitStore.getState().applyRemoteStatus(spacePath, toGitStatus(status));
   } catch (err) {
     console.debug("git fetch/status on focus failed:", err);

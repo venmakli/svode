@@ -64,6 +64,7 @@ export { gitSaveErrorDescription } from "./ui/git-save-error-copy";
 export { dispatchPageSave, hasPageSaveOwner } from "./model/page-save-owner";
 export { useGitStore } from "./model/git-store";
 export { refreshGitStatus } from "./api/git-status-actions";
+export { useGitWatch } from "./hooks/use-git-watch";
 export {
   normalizeGitStatusPath,
   isGitStatusPathDescendant,

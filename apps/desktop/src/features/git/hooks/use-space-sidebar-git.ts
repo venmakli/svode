@@ -21,7 +21,7 @@ export function useSpaceSidebarGit(
   spacePath: string,
   projectPath: string,
 ): SpaceSidebarGitState {
-  useGitWatch(spacePath);
+  useGitWatch(spacePath, projectPath);
   const recovery = useRepositoryAccessPreflight();
   const [pending, setPending] = useState(false);
 
