@@ -114,7 +114,7 @@ export async function publishBlockedSpaces(
       };
     }
     // The proof of the project itself refused; nothing was published.
-    recordProjectResult(project, undefined, error, sameChannel());
+    if (sameChannel()) recordProjectResult(project, undefined, error);
     return { published: 0, total: 0, project: failedOutcome(error) };
   } finally {
     unlisten?.();
@@ -138,10 +138,11 @@ export async function publishBlockedSpaces(
   }));
   if (!synced) return { published, total, project: null };
 
-  recordProjectResult(project, dto.project, dto.projectError, sameChannel());
   const outcome = dto.project
     ? toSyncResult(dto.project)
     : failedOutcome(dto.projectError);
+  if (!sameChannel()) return { published, total, project: outcome };
+  recordProjectResult(project, dto.project, dto.projectError);
   await recordProjectVersions(
     project,
     dto,
@@ -197,14 +198,13 @@ function recordProjectResult(
   project: string,
   report: SyncResultDto | undefined,
   error: unknown,
-  acceptStatus: boolean,
 ) {
   const git = useGitStore.getState();
   git.setSyncError(project, null);
   git.setPublicationBlock(project, null);
   git.setBranchError(project, null);
-  recordGitSyncResult(project, report, error, acceptStatus ? "all" : "ignore");
-  if (report?.type === "success" && !report.remoteStatus && acceptStatus)
+  recordGitSyncResult(project, report, error);
+  if (report?.type === "success" && !report.remoteStatus)
     void refreshGitRemoteStatus(project).catch(() => {});
 }
 

@@ -34,25 +34,26 @@ export function listenGitOperationOutcomes(
   const ready = listenGitSyncState(projectPath, (event) => {
     const pending = event.background ? background : foreground;
     const activity = pending.get(event.repository);
-    const count = activity?.count ?? 0;
-    if (!retained && (event.active || count === 0)) return;
+    if (!retained && (event.active || !activity)) return;
 
-    if (event.active)
-      pending.set(event.repository, {
-        count: count + 1,
-        sameChannel:
-          activity?.sameChannel ??
-          useGitStore.getState().captureStatus(event.repository),
-      });
-    else if (activity && count > 1) activity.count--;
-    else pending.delete(event.repository);
+    // Keep one busy indication for overlapping operations. After a gap,
+    // the previous completion may never arrive: the next start owns it.
+    if (event.active) {
+      if (activity?.sameChannel()) activity.count++;
+      else
+        pending.set(event.repository, {
+          count: 1,
+          sameChannel: useGitStore.getState().captureStatus(event.repository),
+        });
+    } else if (activity && --activity.count === 0)
+      pending.delete(event.repository);
 
     // An outcome without its start may update the counters. Its file list
     // cannot be attributed to the current subscription.
     recordGitOperationOutcome(
       event,
-      event.active || count > 0,
-      !retained || (activity && !activity.sameChannel())
+      event.active ? !activity : activity?.count === 0,
+      !retained || (!event.active && activity && !activity.sameChannel())
         ? "ignore"
         : activity
           ? "all"
@@ -94,6 +95,7 @@ export function recordGitOperationOutcome(
   if (!event.background && trackActivity)
     git.updateBackendSyncing(path, event.active);
   if (event.syncedAt != null) git.setLastSynced(path, event.syncedAt);
+  if (delivery === "ignore") return;
   if (event.active) {
     git.setSyncError(path, null);
     git.setPublicationBlock(path, null);
@@ -108,7 +110,7 @@ export function recordGitSyncResult(
   path: string,
   report: SyncResultDto | null | undefined,
   error: unknown,
-  delivery: StatusDelivery = "all",
+  delivery: "all" | "counters" = "all",
 ) {
   const git = useGitStore.getState();
   if (error) {
@@ -128,11 +130,7 @@ export function recordGitSyncResult(
   const outcome = toSyncResult(report);
   recordSyncPublication(path, outcome);
   recordSyncStop(path, outcome);
-  if (
-    report.type === "success" &&
-    report.remoteStatus &&
-    delivery !== "ignore"
-  ) {
+  if (report.type === "success" && report.remoteStatus) {
     git.applyRemoteStatus(
       path,
       toGitStatus(report.remoteStatus),

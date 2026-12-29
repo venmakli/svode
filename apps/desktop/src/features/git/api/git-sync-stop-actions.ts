@@ -51,20 +51,20 @@ export function recordPublicationStop(path: string, stop: GitSyncStop | null) {
 export const refreshGitSyncStop = coalesceByKey(readGitSyncStop);
 
 async function readGitSyncStop(path: string): Promise<void> {
+  const before = currentStop(path);
   const dto = await getGitSyncPreflight(path);
+  if (before !== currentStop(path)) return;
   const preflight = dto
     ? (syncStopFromResult(toSyncResult(dto)) ?? null)
     : null;
-  const current = currentStop(path);
   useGitStore
     .getState()
     .setSyncStop(
       path,
       preflight ??
-        (current &&
-        (current.kind === "publication" ||
-          syncStopIsBackgroundPreflight(current))
-          ? current
+        (before &&
+        (before.kind === "publication" || syncStopIsBackgroundPreflight(before))
+          ? before
           : null),
     );
 }
@@ -121,7 +121,8 @@ export async function abortGitOperationStop(
 }
 
 function applyAborted(path: string, status: GitStatus, sameChannel: boolean) {
+  if (!sameChannel) return;
   const git = useGitStore.getState();
-  if (sameChannel) git.applyStatus(path, status);
+  git.applyStatus(path, status);
   git.setSyncStop(path, null);
 }

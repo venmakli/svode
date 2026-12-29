@@ -76,15 +76,15 @@ export async function runSync(
   try {
     const dto = await execute();
     const result = toSyncResult(dto);
-    if (!request.current()) return result;
-    if (dto.type === "success" && dto.remoteStatus && sameChannel()) {
+    if (!request.current() || !sameChannel()) return result;
+    if (dto.type === "success" && dto.remoteStatus) {
       git.applyRemoteStatus(spacePath, toGitStatus(dto.remoteStatus));
     }
     recordSyncPublication(spacePath, result);
     recordSyncStop(spacePath, result);
     switch (result.type) {
       case "Success":
-        if (dto.type === "success" && !dto.remoteStatus && sameChannel()) {
+        if (dto.type === "success" && !dto.remoteStatus) {
           void refreshGitRemoteStatus(spacePath).catch(() => {});
           await refreshGitStatus(spacePath).catch(() => {});
         }
@@ -94,7 +94,7 @@ export async function runSync(
         return result;
       case "Conflict":
       case "UnmergedFiles":
-        if (sameChannel()) await refreshGitStatus(spacePath);
+        await refreshGitStatus(spacePath);
         return result;
       case "OperationInProgress":
       case "IncomingConflict":
@@ -104,11 +104,10 @@ export async function runSync(
         return result;
       case "IntegrationAfterTurn":
         // Fetched only: the counters show the incoming changes.
-        if (sameChannel())
-          void refreshGitRemoteStatus(spacePath).catch(() => {});
+        void refreshGitRemoteStatus(spacePath).catch(() => {});
         return result;
       case "Resolved":
-        if (sameChannel()) await refreshGitStatus(spacePath);
+        await refreshGitStatus(spacePath);
         return result;
       case "AuthRequired":
         git.setSyncError(spacePath, "auth");
@@ -117,7 +116,8 @@ export async function runSync(
   } catch (err) {
     if (err instanceof RuntimeOutcomeUnknownError) {
       await reconcileUnknownGitOutcome(spacePath, sameChannel);
-      if (request.current()) git.setSyncError(spacePath, err.message);
+      if (request.current() && sameChannel())
+        git.setSyncError(spacePath, err.message);
       return { type: "Unknown", message: err.message };
     }
     console.error("git_sync failed:", err);
@@ -126,7 +126,7 @@ export async function runSync(
     const block = toGitPublicationBlock(err) ?? undefined;
     const stop = toGitPublicationStop(err) ?? undefined;
     const failed = { type: "Failed" as const, message, block, stop };
-    if (!request.current()) return failed;
+    if (!request.current() || !sameChannel()) return failed;
     if (branchMessage) git.setBranchError(spacePath, branchMessage);
     git.setPublicationBlock(spacePath, block ?? null);
     recordPublicationStop(spacePath, stop ?? null);
