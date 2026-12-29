@@ -20,14 +20,16 @@ import type { useChangesSave } from "../hooks/use-changes-save";
 export function ChangesSaveFooter({
   save,
   dirty,
-  statusError,
+  confirmed,
+  incomplete,
   fileScope,
   onChooseVersion,
   agent,
 }: {
   save: ReturnType<typeof useChangesSave>;
   dirty: boolean;
-  statusError: boolean;
+  confirmed: boolean;
+  incomplete: boolean;
   fileScope: boolean;
   /** Leaves "Changes" for the version choice of the Page a refusal names. */
   onChooseVersion: (refusal: GitCommitRefusal) => void;
@@ -83,12 +85,18 @@ export function ChangesSaveFooter({
         </p>
       ) : null}
       <RepositoryAccessInlineRecovery recovery={save.recovery} />
-      <RepositoryAccessPrimaryButton recovery={save.recovery} />
+      <RepositoryAccessPrimaryButton
+        recovery={save.recovery}
+        disabled={
+          !confirmed &&
+          (save.recovery.readyToRetry || save.recovery.planChanged)
+        }
+      />
       <div className="flex min-w-0 gap-2">
         <Button
           className="min-w-0 flex-1"
           data-changes-commit
-          disabled={!save.editable || save.saving || statusError}
+          disabled={!save.editable || save.saving || !confirmed}
           onClick={() => void save.save(!fileScope)}
         >
           {save.saving ? (
@@ -102,7 +110,8 @@ export function ChangesSaveFooter({
         <CommitWithAgentButton
           agent={agent}
           dirty={dirty}
-          statusError={statusError}
+          confirmed={confirmed}
+          incomplete={incomplete}
         />
       </div>
     </SheetFooter>
@@ -124,19 +133,26 @@ export interface CommitWithAgentAction {
 function CommitWithAgentButton({
   agent,
   dirty,
-  statusError,
+  confirmed,
+  incomplete,
 }: {
   agent: CommitWithAgentAction;
   dirty: boolean;
-  statusError: boolean;
+  confirmed: boolean;
+  incomplete: boolean;
 }) {
-  const reason = !dirty
-    ? m.changes_commit_with_agent_no_changes()
-    : agent.available === false
-      ? m.changes_commit_with_agent_unavailable()
-      : null;
+  const reason =
+    !dirty && confirmed && !incomplete
+      ? m.changes_commit_with_agent_no_changes()
+      : agent.available === false
+        ? m.changes_commit_with_agent_unavailable()
+        : null;
   const disabled =
-    reason !== null || agent.available !== true || agent.preparing || statusError;
+    reason !== null ||
+    agent.available !== true ||
+    agent.preparing ||
+    !confirmed ||
+    !dirty;
   const button = (
     <Button
       type="button"

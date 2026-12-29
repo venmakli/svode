@@ -1176,6 +1176,7 @@
   "git_conflict_cancel": "Cancel",
   "git_conflict_ambiguous_editing": "Remove the conflict marker lines you don't need and edit the text, then apply.",
   "git_status_changed": "Changed",
+  "git_status_last_known": "Showing the last known status.",
   "git_status_untracked": "Untracked",
   "git_status_deleted": "Deleted",
   "git_status_has_changes_inside": "Changes inside",

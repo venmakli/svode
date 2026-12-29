@@ -18,6 +18,7 @@ import {
 } from "@/features/git/editor";
 import { inspectionSaveScope, resolveInspectionScope } from "../model/scope";
 import type { ChangesTarget } from "../model/scope";
+import { changesConfirmed } from "../model/session-scope";
 import { commitSessionArea } from "../api/session-commit";
 
 export function useChangesSave(target: ChangesTarget, open: boolean) {
@@ -50,9 +51,6 @@ export function useChangesSave(target: ChangesTarget, open: boolean) {
       closeRecovery();
     };
   }, [targetKey, closeRecovery]);
-  const statusError = useGitStore((state) =>
-    Boolean(state.statusErrors[target.spacePath]),
-  );
   const editable = repositoryAccessIsEditable(access);
   const save = useCallback(
     async function saveIntent(all = false): Promise<void> {
@@ -62,7 +60,7 @@ export function useChangesSave(target: ChangesTarget, open: boolean) {
         owner.key !== targetKey ||
         busy.current ||
         !editable ||
-        statusError
+        !changesConfirmed(target, useGitStore.getState())
       )
         return;
       busy.current = true;
@@ -127,7 +125,7 @@ export function useChangesSave(target: ChangesTarget, open: boolean) {
         }
       }
     },
-    [editable, recovery, target, targetKey, statusError],
+    [editable, recovery, target, targetKey],
   );
   useEffect(() => {
     if (!open) return;
@@ -156,4 +154,3 @@ export function useChangesSave(target: ChangesTarget, open: boolean) {
     refusal: state?.key === targetKey ? (state.refusal ?? null) : null,
   };
 }
-

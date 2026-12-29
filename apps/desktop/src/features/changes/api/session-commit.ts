@@ -5,7 +5,11 @@ import {
   type GitCommitRefusal,
 } from "@/features/git/editor";
 import type { ChangesTarget } from "../model/scope";
-import { sessionArea, sessionAreaParts } from "../model/session-scope";
+import {
+  captureChangesStatus,
+  sessionArea,
+  sessionAreaParts,
+} from "../model/session-scope";
 
 /**
  * Commit the uncommitted work of a chat session (Stage 11 1.7): only the
@@ -15,9 +19,9 @@ import { sessionArea, sessionAreaParts } from "../model/session-scope";
 export async function commitSessionArea(
   target: ChangesTarget,
 ): Promise<GitCommitRefusal | null> {
-  const parts = sessionAreaParts(
-    sessionArea(target, useGitStore.getState().statuses),
-  );
+  const initial = useGitStore.getState();
+  const current = captureChangesStatus(target, initial);
+  const parts = sessionAreaParts(sessionArea(target, initial.statuses));
   for (const part of parts) {
     const refusal = explicitCommitRefusal(part.spacePath, {
       kind: "space",
@@ -27,6 +31,8 @@ export async function commitSessionArea(
     if (refusal) return refusal;
   }
   for (const part of parts) {
+    // A previous Space's commit may have outlived the connection.
+    if (!current(useGitStore.getState())) return null;
     await commitPathsAndMaybeSync(
       part.spacePath,
       part.paths,

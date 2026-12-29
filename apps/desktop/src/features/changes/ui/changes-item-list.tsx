@@ -33,6 +33,9 @@ export function ChangesItemList({
     <>
       <Accordion
         type="multiple"
+        onFocusCapture={(event) =>
+          accordion.onFocus(event.target as HTMLElement)
+        }
         value={accordion.expanded}
         onValueChange={accordion.setExpanded}
         className="px-4"

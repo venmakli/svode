@@ -18,7 +18,12 @@ import {
   resolveInspectionScope,
   type ChangesTarget,
 } from "../model/scope";
-import { sessionArea, sessionAreaParts } from "../model/session-scope";
+import {
+  captureChangesStatus,
+  changesConfirmed,
+  sessionArea,
+  sessionAreaParts,
+} from "../model/session-scope";
 
 /**
  * «Зафиксировать с агентом» of a "Changes" window (Stage 11 1.10): whether
@@ -38,11 +43,25 @@ export function useCommitWithAgent(target: ChangesTarget, open: boolean) {
   const [preparing, setPreparing] = useState(false);
 
   const prepare = useCallback(async (): Promise<AgentRequest | null> => {
+    const snapshot = useGitStore.getState();
+    if (!changesConfirmed(target, snapshot)) return null;
+    const current = captureChangesStatus(target, snapshot);
+    const parts = areaParts(target);
     setPreparing(true);
     try {
-      const sections = groupsByRepository(
-        await loadUncommittedGroups(areaParts(target)),
-      );
+      const groups = await loadUncommittedGroups(parts);
+      if (!current(useGitStore.getState())) return null;
+      const latest = areaParts(target);
+      if (
+        parts.length !== latest.length ||
+        parts.some(
+          ({ spacePath, paths }, index) =>
+            spacePath !== latest[index].spacePath ||
+            paths.join("\0") !== latest[index].paths.join("\0"),
+        )
+      )
+        return null;
+      const sections = groupsByRepository(groups);
       if (sections.length === 0) {
         toast.info(m.changes_commit_with_agent_no_changes());
         return null;
@@ -54,6 +73,7 @@ export function useCommitWithAgent(target: ChangesTarget, open: boolean) {
         mark: "agent_commits",
       };
     } catch (error) {
+      if (!current(useGitStore.getState())) return null;
       console.error("Failed to compose the request for the agent:", error);
       toast.error(m.changes_commit_with_agent_failed());
       return null;

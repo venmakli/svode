@@ -92,8 +92,10 @@ export function RepositoryAccessInlineRecovery({
 
 export function RepositoryAccessPrimaryButton({
   recovery,
+  disabled = false,
 }: {
   recovery: RepositoryAccessPreflightController;
+  disabled?: boolean;
 }) {
   if (!recovery.open || !recovery.pending) return null;
   const label = repositoryAccessPrimaryActionLabel(recovery);
@@ -102,7 +104,7 @@ export function RepositoryAccessPrimaryButton({
   return (
     <Button
       type="button"
-      disabled={recovery.busy}
+      disabled={recovery.busy || disabled}
       onClick={recovery.runPrimaryAction}
     >
       {recovery.busy ? (

@@ -62,7 +62,7 @@ export type {
 export { gitSaveErrorFromError, type GitSaveError } from "./api/git-save-error";
 export { gitSaveErrorDescription } from "./ui/git-save-error-copy";
 export { dispatchPageSave, hasPageSaveOwner } from "./model/page-save-owner";
-export { useGitStore } from "./model/git-store";
+export { isGitStatusConfirmed, useGitStore } from "./model/git-store";
 export { refreshGitStatus } from "./api/git-status-actions";
 export { useGitWatch } from "./hooks/use-git-watch";
 export {

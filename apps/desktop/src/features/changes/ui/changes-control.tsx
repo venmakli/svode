@@ -8,18 +8,13 @@ import {
   TooltipContent,
   TooltipTrigger,
 } from "@/components/ui/tooltip";
-import { refreshGitStatus, useGitStore } from "@/features/git";
+import { refreshGitStatus } from "@/features/git";
 import type { GitCommitRefusal } from "@/features/git/editor";
 import { PeekCloseButton } from "@/shared/ui/peek-top-bar";
 import * as m from "@/paraglide/messages.js";
-import {
-  inspectionPaths,
-  resolveInspectionScope,
-  type ChangesTarget,
-} from "../model/scope";
+import { resolveInspectionScope, type ChangesTarget } from "../model/scope";
 import { createItemReader } from "../model/item-reader";
 import { useSessionArea } from "../hooks/use-session-area";
-import { sessionAreaPaths } from "../model/session-scope";
 import { ChangesBody } from "./changes-body";
 import { SessionChangesBody } from "./session-changes-body";
 import { ChangesSaveFooter } from "./changes-save-footer";
@@ -53,35 +48,19 @@ function ScopeChangesControl({
   origin: "main" | "peek";
 }) {
   const [open, setOpen] = useState(false);
-  const status = useGitStore((state) => state.statuses[target.spacePath]);
-  const { kind, sourceShape, spacePath, path } = target;
-  const scope = useMemo(
-    () => resolveInspectionScope({ kind, sourceShape, spacePath, path }),
-    [kind, sourceShape, spacePath, path],
-  );
-  const area = useSessionArea(target);
-  const paths = area ? sessionAreaPaths(area) : inspectionPaths(scope, status);
-  const dirty = paths.length > 0;
-  const statusError = useGitStore((state) =>
-    Boolean(state.statusErrors[target.spacePath]),
-  );
-  const incomplete = area
-    ? area.incomplete
-    : status
-      ? status.omittedFiles > 0
-      : false;
+  const { area, paths, confirmed, incomplete } = useSessionArea(target);
+  const dirty = confirmed && paths.length > 0;
   const count = changesCount(paths.length, incomplete);
-  const read = area ? area.read : Boolean(status);
   // Quiet control: "no changes" is claimed only for a readable full status.
   const label = area
     ? dirty
       ? m.changes_session_label({ count })
-      : read && !statusError && !incomplete
+      : confirmed && !incomplete
         ? m.changes_session_clean_label()
         : m.changes_session_title()
     : dirty
       ? m.changes_scope_label({ name: target.name, count })
-      : read && !statusError && !incomplete
+      : confirmed && !incomplete
         ? m.changes_scope_clean_label({ name: target.name })
         : m.changes_scope_title({ name: target.name });
   return (
@@ -169,18 +148,9 @@ function ChangesSheetContent({
     spaceShown && requested.kind === "session"
       ? sessionSpaceTarget(requested)
       : requested;
-  const status = useGitStore((state) => state.statuses[target.spacePath]);
-  const { kind, sourceShape, spacePath, path } = target;
-  const scope = useMemo(
-    () => resolveInspectionScope({ kind, sourceShape, spacePath, path }),
-    [kind, sourceShape, spacePath, path],
-  );
-  const area = useSessionArea(target, open && !repairOnly);
-  const paths = area ? sessionAreaPaths(area) : inspectionPaths(scope, status);
+  const view = useSessionArea(target, open && !repairOnly);
+  const { scope, area, paths, confirmed } = view;
   const dirty = paths.length > 0;
-  const statusError = useGitStore(
-    (state) => state.statusErrors[target.spacePath],
-  );
   const reader = useMemo(() => createItemReader(), []);
   const save = useChangesSave(target, open && !repairOnly);
   // The version choice opens once "Changes" has closed and let go of focus.
@@ -230,17 +200,15 @@ function ChangesSheetContent({
           open={open}
           target={target}
           area={area}
+          view={view}
           reader={reader}
           onShowSpace={() => setSpaceShown(true)}
         />
       ) : (
         <ChangesBody
-          key={`${scope.kind}:${scope.path}`}
+          key={`${scope.spacePath}:${scope.kind}:${scope.path}`}
           open={open}
-          scope={scope}
-          status={status}
-          error={statusError}
-          paths={paths}
+          view={view}
           reader={reader}
           name={target.name}
         />
@@ -249,7 +217,8 @@ function ChangesSheetContent({
         <ChangesSaveFooter
           save={save}
           dirty={dirty}
-          statusError={Boolean(statusError)}
+          confirmed={confirmed}
+          incomplete={view.incomplete}
           fileScope={scope.kind === "file"}
           onChooseVersion={(refusal) => {
             versionChoiceRef.current = refusal;

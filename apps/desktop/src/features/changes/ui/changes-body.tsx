@@ -1,59 +1,43 @@
-import { useRef, useState, type ReactNode } from "react";
-import { Alert, AlertDescription } from "@/components/ui/alert";
-import { Button } from "@/components/ui/button";
+import type { ReactNode } from "react";
 import { Empty, EmptyHeader, EmptyTitle } from "@/components/ui/empty";
 import {
   SheetDescription,
   SheetHeader,
   SheetTitle,
 } from "@/components/ui/sheet";
-import { Skeleton } from "@/components/ui/skeleton";
-import {
-  refreshGitStatus,
-  useGitConflictKinds,
-  type GitStatus,
-  type GitStatusFailure,
-} from "@/features/git";
+import { useGitConflictKinds } from "@/features/git";
+import type { ChangesStatus } from "../hooks/use-session-area";
+import { ChangesStatusNotices } from "./changes-status-notices";
 import * as m from "@/paraglide/messages.js";
-import { useChangesAccordion } from "../hooks/use-changes-accordion";
+import {
+  useChangesAccordion,
+  useChangesList,
+} from "../hooks/use-changes-accordion";
 import { useChangesStats } from "../hooks/use-changes-stats";
 import type { ItemReader } from "../model/item-reader";
-import type { InspectionScope } from "../model/scope";
-import {
-  filterChanges,
-  summarizeChanges,
-  type ChangesFilter,
-} from "../model/list-summary";
+import { filterChanges, summarizeChanges } from "../model/list-summary";
 import { ChangedItem } from "./changed-item";
 import { ChangesItemList } from "./changes-item-list";
-import {
-  ChangesFilterSelect,
-  ChangesSummary,
-  changesCount,
-} from "./changes-toolbar";
+import { ChangesFilterSelect, ChangesSummary } from "./changes-toolbar";
 
 export function ChangesBody({
   open,
-  scope,
-  status,
-  error,
-  paths: statusPaths,
+  view,
   reader,
   name,
   after,
 }: {
   open: boolean;
-  scope: InspectionScope;
-  status?: GitStatus;
-  error?: GitStatusFailure;
-  paths: string[];
+  view: ChangesStatus;
   reader: ItemReader;
   name: string;
   /** Shown under the list, such as the rest of a session's Space. */
   after?: ReactNode;
 }) {
-  const body = useRef<HTMLDivElement>(null);
-  const [filter, setFilter] = useState<ChangesFilter>("all");
+  const { scope, paths: statusPaths, confirmed, incomplete } = view;
+  const { status } = view.snapshots[0];
+  const { body, filter, onFilterChange, onFocusCapture, onBlurCapture } =
+    useChangesList();
   const files = new Map(status?.files.map((file) => [file.path, file]));
   const conflicts = useGitConflictKinds(scope.spacePath, status);
   // A conflict of several paths is one item of a list, at its entry.
@@ -62,11 +46,10 @@ export function ChangesBody({
       ? statusPaths
       : statusPaths.filter((path) => !conflicts.partners.has(path));
   const filtered = filterChanges(paths, files, filter);
-  const accordion = useChangesAccordion(paths, body, filtered.paths);
+  const accordion = useChangesAccordion(paths, filtered.paths, filter);
   const stats = useChangesStats(scope, status, paths);
-  const toolbar = scope.kind !== "file" && status && !error;
-  // A list that omits paths never claims a scope or a filter is clean.
-  const incomplete = !error && status ? status.omittedFiles > 0 : false;
+  const toolbar = scope.kind !== "file" && status;
+  const complete = confirmed && !incomplete;
   return (
     <>
       <SheetHeader className="shrink-0 pt-3 pr-12">
@@ -77,17 +60,17 @@ export function ChangesBody({
           <SheetTitle>{m.changes_title()}</SheetTitle>
           {toolbar ? (
             <>
-              <ChangesSummary
-                summary={summarizeChanges(filtered.paths, stats)}
-              />
+              {confirmed && (
+                <ChangesSummary
+                  summary={summarizeChanges(filtered.paths, stats)}
+                />
+              )}
               <ChangesFilterSelect
                 className="ml-auto"
                 filter={filter}
-                onFilterChange={(next) => {
-                  setFilter(next);
-                  if (body.current) body.current.scrollTop = 0;
-                }}
+                onFilterChange={onFilterChange}
                 counts={filtered.counts}
+                confirmed={confirmed}
                 incomplete={incomplete}
               />
             </>
@@ -104,65 +87,35 @@ export function ChangesBody({
           tabIndex={-1}
           className="min-h-0 flex-1 overflow-y-auto overflow-x-hidden"
           data-changes-body
-          onFocusCapture={(event) =>
-            accordion.onFocus(event.target as HTMLElement)
-          }
-          onBlurCapture={(event) => accordion.onBlur(event.relatedTarget)}
+          onFocusCapture={onFocusCapture}
+          onBlurCapture={onBlurCapture}
         >
-          {error ? (
-            <Alert>
-              <AlertDescription>
-                {error.kind === "timed_out"
-                  ? m.changes_repository_timeout({
-                      repository: error.repository,
-                    })
-                  : m.changes_repository_failed()}
-              </AlertDescription>
-              <Button
-                variant="outline"
-                onClick={() => void refreshGitStatus(scope.spacePath)}
-              >
-                {m.changes_retry()}
-              </Button>
-            </Alert>
-          ) : null}
-          {incomplete && status ? (
-            <Alert className="mx-4 mb-2 w-auto" data-changes-list-truncated>
-              <AlertDescription>
-                {m.changes_list_truncated({
-                  shown: changesCount(status.files.length, false),
-                  total: changesCount(status.totalFiles, false),
-                })}
-              </AlertDescription>
-            </Alert>
-          ) : null}
-          {!status ? (
-            error ? null : (
-              <Skeleton className="m-4 h-32" />
-            )
-          ) : paths.length === 0 ? (
-            error || incomplete ? null : (
+          <ChangesStatusNotices view={view} />
+          {!status ? null : paths.length === 0 ? (
+            complete ? (
               <Empty>
                 <EmptyHeader>
                   <EmptyTitle>{m.changes_clean()}</EmptyTitle>
                 </EmptyHeader>
               </Empty>
-            )
+            ) : null
           ) : scope.kind === "file" ? (
-            <ChangedItem
-              exact
-              reader={reader}
-              scope={scope}
-              path={paths[0]}
-              name={name}
-              state={files.get(paths[0])!.state}
-              status={status}
-              expanded
-              conflictKind={conflicts.kinds.get(paths[0])}
-            />
+            <div data-changes-item={paths[0]}>
+              <ChangedItem
+                exact
+                reader={reader}
+                scope={scope}
+                path={paths[0]}
+                name={name}
+                state={files.get(paths[0])!.state}
+                status={status}
+                expanded
+                conflictKind={conflicts.kinds.get(paths[0])}
+              />
+            </div>
           ) : (
             <>
-              {filtered.paths.length === 0 && !incomplete ? (
+              {filtered.paths.length === 0 && complete ? (
                 <Empty>
                   <EmptyHeader>
                     <EmptyTitle>{m.changes_filter_empty()}</EmptyTitle>

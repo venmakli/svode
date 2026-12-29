@@ -3,7 +3,11 @@ import { clearNativeMocks, mockNativeIpc } from "@/platform/native/testing";
 import { setActiveCopySession } from "@/platform/runtime/copy-address";
 import { createTestDom } from "@/shared/testing/dom";
 import { useGitStore, type GitStatus } from "../model";
-import { commitAllSpace, runSync } from "./git-actions";
+import {
+  commitAllSpace,
+  commitSaveScopeAndMaybeSync,
+  runSync,
+} from "./git-actions";
 import { refreshGitOnWindowFocus } from "./git-focus-actions";
 import { listenGitOperationOutcomes } from "./git-operation-events";
 import {
@@ -153,6 +157,68 @@ test("refresh reconciles only observed addresses of this copy, even without remo
     expect(f.calls).toEqual(Array(10).fill("git_status"));
   } finally {
     await f.dispose();
+  }
+});
+
+test("a failed pre-commit read does not commit paths from the previous status", async () => {
+  const root = "/df425-preflight";
+  const f = await setup(root);
+  const status = Promise.withResolvers<GitStatus>();
+  const scope = { kind: "space", path: "", label: "space" } as const;
+  try {
+    f.answers.set(root, snapshot(root, "Diary.md"));
+    f.watch();
+    await settle();
+    f.answers.set(root, status.promise);
+    const save = commitSaveScopeAndMaybeSync(root, scope, []);
+    status.reject(new Error("offline"));
+    expect(await save).toBeNull();
+    expect(state().statuses[root].files[0].path).toBe("Diary.md");
+    expect(state().statusErrors[root]?.kind).toBe("unavailable");
+    expect(f.calls).toEqual(["git_status", "git_status"]);
+
+    // Even an explicit write must not become a commit in a different copy.
+    const delayed = Promise.withResolvers<GitStatus>();
+    f.answers.set(root, delayed.promise);
+    const pending = commitSaveScopeAndMaybeSync(root, scope, ["draft.md"]);
+    state().invalidateStatus(root, "refresh", "other copy");
+    state().applyStatus(root, snapshot(root, "different.md"));
+    delayed.resolve(snapshot(root, "draft.md"));
+    expect(await pending).toBeNull();
+    expect(state().statuses[root].files[0].path).toBe("different.md");
+    expect(f.calls).toEqual(["git_status", "git_status", "git_status"]);
+  } finally {
+    await f.dispose();
+  }
+});
+
+test("a superseded pre-commit read never consumes the list still shown before the next read", async () => {
+  const root = "/df425-changed";
+  const scope = { kind: "space", path: "", label: "space" } as const;
+  for (const signal of ["space:dirty", "git:committed"]) {
+    const f = await setup(root);
+    const stale = Promise.withResolvers<GitStatus>();
+    const fresh = Promise.withResolvers<GitStatus>();
+    try {
+      f.answers.set(root, snapshot(root, "A.md"));
+      f.watch();
+      await settle();
+      f.answers.set(root, stale.promise);
+      const save = commitSaveScopeAndMaybeSync(root, scope, []);
+      f.answers.set(root, fresh.promise);
+      f.signal(signal, { space: root, spacePath: root, repoPath: root });
+      stale.resolve(snapshot(root, "B.md"));
+      expect(await save).toBeNull();
+      expect(state().statuses[root].files[0].path).toBe("A.md");
+      fresh.resolve(snapshot(root, "C.md"));
+      await refreshGitStatus(root);
+      expect(state().statuses[root].files[0].path).toBe("C.md");
+      expect(f.calls.every((call) => call === "git_status")).toBe(true);
+    } finally {
+      stale.resolve(snapshot(root));
+      fresh.resolve(snapshot(root));
+      await f.dispose();
+    }
   }
 });
 

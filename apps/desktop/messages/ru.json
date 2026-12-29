@@ -1176,6 +1176,7 @@
   "git_conflict_cancel": "Отмена",
   "git_conflict_ambiguous_editing": "Удалите лишние строки маркеров и отредактируйте текст, затем примените.",
   "git_status_changed": "Изменён",
+  "git_status_last_known": "Показаны последние известные данные.",
   "git_status_untracked": "Не отслеживается",
   "git_status_deleted": "Удалён",
   "git_status_has_changes_inside": "Есть изменения внутри",

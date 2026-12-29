@@ -35,12 +35,14 @@ export function ChangesFilterSelect({
   filter,
   onFilterChange,
   counts,
+  confirmed,
   incomplete,
   className,
 }: {
   filter: ChangesFilter;
   onFilterChange: (filter: ChangesFilter) => void;
   counts: Record<ChangesFilter, number>;
+  confirmed: boolean;
   incomplete: boolean;
   className?: string;
 }) {
@@ -62,7 +64,8 @@ export function ChangesFilterSelect({
       >
         <SelectValue>
           <ChangeStateIcon state={filter} />
-          {labels[filter]} · {changesCount(counts[filter], incomplete)}
+          {labels[filter]}
+          {confirmed && ` · ${changesCount(counts[filter], incomplete)}`}
         </SelectValue>
       </SelectTrigger>
       <SelectContent position="popper" align="end">
@@ -70,7 +73,8 @@ export function ChangesFilterSelect({
           {filters.map((value) => (
             <SelectItem key={value} value={value} textValue={labels[value]}>
               <ChangeStateIcon state={value} />
-              {labels[value]} · {changesCount(counts[value], incomplete)}
+              {labels[value]}
+              {confirmed && ` · ${changesCount(counts[value], incomplete)}`}
             </SelectItem>
           ))}
         </SelectGroup>

@@ -5,7 +5,12 @@ import { fileURLToPath } from "node:url";
 import { act } from "react";
 import { createRoot } from "react-dom/client";
 import { JSDOM } from "jsdom";
-import { clearNativeMocks, mockNativeIpc } from "@/platform/native/testing";
+import type { GitStatus } from "@/features/git";
+import {
+  clearNativeMocks,
+  emitNativeTestEvent,
+  mockNativeIpc,
+} from "@/platform/native/testing";
 
 if (process.env.SVODE_CHANGES_DOM !== "1") {
   test("Changes DOM scenarios", () => {
@@ -17,6 +22,421 @@ if (process.env.SVODE_CHANGES_DOM !== "1") {
     if (child.status !== 0) throw new Error(child.stdout + child.stderr);
   }, 60_000);
 } else {
+  for (const locale of ["en", "ru"] as const) {
+    test(`file and parent markers follow only their own Space and preserve pending edits (${locale})`, async () => {
+      const f = await reconciliationFixture(locale);
+      const { project, neighbor, m, doc, answers, trigger } = f;
+      const marker = (id: string) =>
+        doc.querySelector<HTMLElement>(`[data-marker="${id}"] [aria-label]`);
+      const loading = Promise.withResolvers<GitStatus>();
+      try {
+        answers.set(project, staged("folder/Diary.md"));
+        answers.set(neighbor, staged());
+        await f.mount("main", true);
+        expect(trigger().textContent).toBe("1");
+        expect(marker("file")?.getAttribute("aria-label")).toContain(
+          m.git_status_changed(),
+        );
+        expect(marker("folder")?.getAttribute("aria-label")).toContain(
+          m.git_status_has_changes_inside(),
+        );
+        expect(marker("root")?.getAttribute("aria-label")).toContain(
+          m.git_status_has_changes_inside(),
+        );
+        expect(marker("neighbor")).toBeNull();
+        const editor = marker("editor")!.getAttribute("aria-label");
+        answers.set(project, loading.promise);
+        await f.refresh();
+        for (const id of ["file", "folder", "root"]) {
+          expect(marker(id)?.getAttribute("aria-label")).toContain(
+            m.git_status_last_known(),
+          );
+        }
+        await f.step(() => {
+          marker("file")!.tabIndex = -1;
+          marker("file")!.focus();
+        });
+        expect(doc.querySelector('[role="tooltip"]')?.textContent).toContain(
+          m.git_status_last_known(),
+        );
+        await f.step(() => loading.reject(timeout));
+        expect(marker("folder")?.getAttribute("aria-label")).toContain(
+          m.git_status_last_known(),
+        );
+        expect(marker("editor")?.getAttribute("aria-label")).toBe(editor);
+        answers.set(project, staged());
+        await f.refresh();
+        expect(marker("file")).toBeNull();
+        expect(marker("folder")).toBeNull();
+        expect(marker("root")).toBeNull();
+        expect(marker("editor")?.getAttribute("aria-label")).toBe(editor);
+        expect(trigger().textContent).toBe("");
+        await f.step(() => trigger().click());
+        expect(f.body().textContent).toContain(m.changes_clean());
+        answers.set(project, staged("folder/Diary.md"));
+        await f.refresh();
+        expect(f.row("folder/Diary.md")).toBeTruthy();
+        expect(f.row("draft.md")).toBeNull();
+        expect(trigger().textContent).toBe("1");
+        expect(marker("file")?.getAttribute("aria-label")).not.toContain(
+          m.git_status_last_known(),
+        );
+        expect(marker("neighbor")).toBeNull();
+      } finally {
+        loading.resolve(staged());
+        await f.dispose();
+      }
+    });
+
+    test(`session checks empty Spaces and retains the filtered row across sections (${locale})`, async () => {
+      const f = await reconciliationFixture(locale);
+      const { project, neighbor, m, trigger, body, row, doc, answers, reads } =
+        f;
+      const unavailable = () => {
+        expect(trigger().textContent).toBe("");
+        expect(trigger().getAttribute("aria-label")).toBe(
+          m.changes_session_title(),
+        );
+        expect(body().textContent).toContain(
+          m.changes_repository_timeout({ repository: timeout.repository }),
+        );
+        f.assertNoEmptyClaim();
+      };
+      const failed = Promise.withResolvers<GitStatus>();
+      try {
+        answers.set(project, staged());
+        answers.set(neighbor, failed.promise);
+        await f.mount("session");
+        await f.step(() => trigger().click());
+        f.assertNoEmptyClaim();
+        await f.step(() => failed.reject(timeout));
+        unavailable();
+        answers.set(project, staged("Diary.md"));
+        await f.refresh();
+        unavailable();
+        expect(row("Diary.md")).toBeTruthy();
+        await f.assertBlocked();
+        await selectChangeFilter(f.dom, m.changes_filter_modified());
+        await f.step(() => {
+          row("Diary.md").focus();
+          row("Diary.md").click();
+        });
+        const surviving = row("Diary.md");
+        const assertSurvived = () => {
+          expect(surviving.isConnected).toBe(true);
+          expect(doc.activeElement === surviving).toBe(true);
+          expect(surviving.getAttribute("aria-expanded")).toBe("true");
+          expect(f.filter()).toContain(m.changes_filter_modified());
+        };
+        answers.set(neighbor, staged("Other.md", "Diary.md"));
+        reads.length = 0;
+        await f.retry();
+        expect(reads).toEqual([neighbor]);
+        expect(trigger().textContent).toBe("3");
+        expect(f.commit().disabled).toBe(false);
+        expect(f.agent().disabled).toBe(false);
+        expect(row("Other.md")).toBeTruthy();
+        const diaries = doc.querySelectorAll(
+          '[data-changes-item-trigger="Diary.md"]',
+        );
+        expect(diaries.length).toBe(2);
+        expect(diaries[1].getAttribute("aria-expanded")).toBe("false");
+        assertSurvived();
+        answers.set(neighbor, staged());
+        await f.refresh([neighbor]);
+        expect(trigger().textContent).toBe("1");
+        assertSurvived();
+
+        const delayed = Promise.withResolvers<GitStatus>();
+        answers.set(neighbor, delayed.promise);
+        await f.refresh([neighbor], true);
+        expect(body().textContent).toContain(m.changes_updating());
+        await f.assertBlocked();
+        await f.step(() => delayed.reject(timeout));
+        unavailable();
+        assertSurvived();
+        answers.set(neighbor, {
+          ...staged("Other.md"),
+          omittedFiles: 1,
+          totalFiles: 2,
+        });
+        await f.refresh([neighbor]);
+        expect(trigger().textContent).toBe("2+");
+        expect(
+          body().querySelector("[data-changes-list-truncated]"),
+        ).toBeTruthy();
+        assertSurvived();
+        answers.set(project, staged());
+        await f.refresh();
+        expect(doc.activeElement === row("Other.md")).toBe(true);
+        answers.set(neighbor, staged());
+        await f.refresh([neighbor]);
+        expect(doc.activeElement === body()).toBe(true);
+        expect(trigger().getAttribute("aria-label")).toBe(
+          m.changes_session_clean_label(),
+        );
+        expect(body().textContent).toContain(m.changes_clean());
+        answers.set(project, staged("Diary.md"));
+        answers.set(neighbor, staged("Other.md"));
+        await f.refresh([neighbor]);
+        await selectChangeFilter(f.dom, m.changes_filter_deleted());
+        expect(body().textContent).toContain(m.changes_filter_empty());
+        expect(body().querySelector("section:not([hidden])")).toBeNull();
+      } finally {
+        failed.resolve(staged());
+        await f.dispose();
+      }
+    });
+
+    for (const origin of ["main", "peek"] as const) {
+      test(`${origin} reconciles staged and clean files in place (${locale})`, async () => {
+        const f = await reconciliationFixture(locale);
+        const { m, project, doc, trigger, body, row, answers } = f;
+        const title = m.changes_scope_title({ name: "README" });
+        const pending = Promise.withResolvers<GitStatus>();
+        try {
+          answers.set(project, staged("Diary.md"));
+          await f.mount(origin);
+          expect(trigger().textContent).toBe("1");
+          answers.set(project, pending.promise);
+          await f.refresh();
+          expect(trigger().textContent).toBe("");
+          expect(trigger().getAttribute("aria-label")).toBe(title);
+          await f.step(() => trigger().focus());
+          expect(doc.querySelector('[role="tooltip"]')?.textContent).toBe(
+            title,
+          );
+          await f.step(() => trigger().click());
+          expect(body().textContent).toContain(m.changes_updating());
+          expect(body().textContent).toContain(m.git_status_last_known());
+          expect(row("Diary.md").getAttribute("aria-label")).toContain(
+            m.changes_modified(),
+          );
+          await f.assertBlocked();
+          await f.step(() => pending.reject(new Error("offline")));
+          expect(body().textContent).toContain(m.changes_repository_failed());
+          expect(body().textContent).toContain(m.git_status_last_known());
+          expect(row("Diary.md")).toBeTruthy();
+          await f.assertBlocked();
+
+          answers.set(project, staged("Diary.md", "notes.md", "removed.md"));
+          await f.retry();
+          expect(trigger().textContent).toBe("3");
+          expect(body().textContent).not.toContain(m.git_status_last_known());
+          const { useGitStore } = await import("@/features/git");
+          // A command can replace the snapshot before another render.
+          await f.step(() => {
+            row("removed.md").focus();
+            useGitStore
+              .getState()
+              .applyStatus(project, staged("Diary.md", "notes.md"));
+          });
+          expect(
+            doc.activeElement?.getAttribute("data-changes-item-trigger"),
+          ).toBe("notes.md");
+          await selectChangeFilter(f.dom, m.changes_filter_modified());
+          await f.step(() => {
+            row("Diary.md").focus();
+            row("Diary.md").click();
+          });
+          expect(body().textContent).toContain(m.changes_index_only());
+          answers.set(project, staged("Diary.md"));
+          await f.refresh();
+          expect(doc.activeElement === row("Diary.md")).toBe(true);
+          expect(row("Diary.md").getAttribute("aria-expanded")).toBe("true");
+          expect(f.filter()).toBe(`${m.changes_filter_modified()} · 1`);
+
+          answers.set(project, staged());
+          await f.refresh();
+          expect(row("Diary.md")).toBeNull();
+          expect(doc.activeElement === body()).toBe(true);
+          expect(body().textContent).toContain(m.changes_clean());
+          expect(trigger().getAttribute("aria-label")).toBe(
+            m.changes_scope_clean_label({ name: "README" }),
+          );
+          const loading = Promise.withResolvers<GitStatus>();
+          answers.set(project, loading.promise);
+          await f.refresh();
+          expect(trigger().getAttribute("aria-label")).toBe(title);
+          expect(body().textContent).toContain(m.changes_updating());
+          f.assertNoEmptyClaim();
+          await f.step(() => loading.reject(timeout));
+          expect(body().textContent).toContain(
+            m.changes_repository_timeout({ repository: timeout.repository }),
+          );
+          f.assertNoEmptyClaim();
+          answers.set(project, staged("Diary.md"));
+          await f.refresh();
+          expect(trigger().textContent).toBe("1");
+          expect(row("Diary.md")).toBeTruthy();
+          expect(body().querySelector('[role="alert"]')).toBeNull();
+
+          await selectChangeFilter(f.dom, m.changes_filter_deleted());
+          expect(body().textContent).toContain(m.changes_filter_empty());
+          const filtered = Promise.withResolvers<GitStatus>();
+          answers.set(project, filtered.promise);
+          await f.refresh();
+          expect(f.filter()).toBe(m.changes_filter_deleted());
+          f.assertNoEmptyClaim();
+          await f.step(() => filtered.reject(timeout));
+          expect(f.filter()).toBe(m.changes_filter_deleted());
+          f.assertNoEmptyClaim();
+          answers.set(project, {
+            ...staged("Diary.md"),
+            omittedFiles: 2,
+            totalFiles: 3,
+          });
+          await f.refresh();
+          expect(trigger().textContent).toBe("1+");
+          expect(f.filter()).toBe(`${m.changes_filter_deleted()} · 0+`);
+          expect(
+            body().querySelector("[data-changes-list-truncated]"),
+          ).toBeTruthy();
+          f.assertNoEmptyClaim();
+          const filter = doc.querySelector<HTMLButtonElement>(
+            '[data-changes-toolbar] [role="combobox"]',
+          )!;
+          await f.step(() => filter.focus());
+          answers.set(project, staged());
+          await f.refresh();
+          expect(doc.activeElement === filter).toBe(true);
+        } finally {
+          pending.resolve(staged());
+          await f.dispose();
+        }
+      });
+    }
+
+    test(`standalone window recovers without a snapshot and preserves a pending save (${locale})`, async () => {
+      const f = await reconciliationFixture(locale);
+      const { project, m, body, answers, commands } = f;
+      const { useGitStore } = await import("@/features/git");
+      const { registerPageSaveOwner } = await import("@/features/git/editor");
+      const loading = Promise.withResolvers<GitStatus>();
+      const saving = Promise.withResolvers<null>();
+      const release = registerPageSaveOwner(project, "Diary.md", {
+        save: () => {
+          commands.push("save");
+          return commands.length === 1 ? saving.promise : Promise.resolve(null);
+        },
+        saveAll: async () => {
+          commands.push("saveAll");
+          return null;
+        },
+        sourceConflict: () => null,
+      });
+      try {
+        answers.set(project, loading.promise);
+        await f.mount("window");
+        f.assertNoEmptyClaim();
+        expect(body().textContent).toContain(m.changes_updating());
+        expect(body().textContent).not.toContain(m.git_status_last_known());
+        expect(f.commit()).toBeNull();
+        await f.step(() => loading.reject(new Error("offline")));
+        expect(body().textContent).toContain(m.changes_repository_failed());
+        expect(body().textContent).not.toContain(m.git_status_last_known());
+        f.assertNoEmptyClaim();
+        await f.step(() => f.shortcut(false));
+        expect(commands).toEqual([]);
+        answers.set(project, staged("Diary.md"));
+        await f.retry();
+        expect(body().textContent).toContain(m.changes_index_only());
+        expect(f.commit().disabled).toBe(false);
+        await f.step(() => f.commit().click());
+        expect(commands).toEqual(["save"]);
+        const state = useGitStore.getState;
+        const warning = {
+          kind: "commit" as const,
+          cause: null,
+          branchMessage: null,
+          project,
+        };
+        await f.step(() => {
+          state().setAutoVersion(project, warning);
+          state().setSyncStop(project, { kind: "explicit_sync" });
+          state().setPublicationBlock(project, {
+            project,
+            spaces: [{ path: "Neighbor", class: "local_commits" }],
+          });
+        });
+        const held = Promise.withResolvers<GitStatus>();
+        answers.set(project, held.promise);
+        await f.refresh();
+        await f.step(() => held.reject(timeout));
+        await f.step(() =>
+          saving.reject({
+            kind: "repository_access_denied",
+            repositoryId: project,
+            status: "unknown",
+            reason: "expired",
+          }),
+        );
+        expect(f.doc.body.textContent).toContain(m.changes_save_failed());
+        expect(f.commit().disabled).toBe(true);
+        const resumeSave = () =>
+          [
+            ...f.doc.querySelectorAll<HTMLButtonElement>(
+              '[data-slot="sheet-footer"] button',
+            ),
+          ].find(
+            (button) =>
+              button.textContent ===
+              m.git_access_preflight_retry({ action: m.changes_save() }),
+          );
+        expect(resumeSave()?.disabled).toBe(true);
+        await f.step(() => resumeSave()!.click());
+        await f.step(() => f.shortcut(false));
+        expect(commands).toEqual(["save"]);
+        answers.set(project, staged("Diary.md"));
+        await f.retry();
+        expect(f.doc.body.textContent).toContain(m.changes_save_failed());
+        expect(f.commit().disabled).toBe(false);
+        expect(state().autoVersion[project]).toEqual(warning);
+        expect(state().syncStop[project]?.kind).toBe("explicit_sync");
+        expect(state().publicationBlock[project]?.spaces[0]?.path).toBe(
+          "Neighbor",
+        );
+        expect(resumeSave()?.disabled).toBe(false);
+        await f.step(() => resumeSave()!.click());
+        expect(commands).toEqual(["save", "save"]);
+        expect(f.doc.body.textContent).not.toContain(m.changes_save_failed());
+      } finally {
+        loading.resolve(staged());
+        saving.resolve(null);
+        release();
+        await f.dispose();
+      }
+    });
+  }
+
+  test("a removed row on the second page keeps focus on its visible neighbor", async () => {
+    const f = await reconciliationFixture("en");
+    const { answers, project, doc, m, row } = f;
+    const paths = Array.from(
+      { length: 100 },
+      (_, index) => `note-${index + 1}.md`,
+    );
+    try {
+      answers.set(project, staged(...paths));
+      await f.mount("main");
+      await f.step(() => f.trigger().click());
+      const more = [...f.body().querySelectorAll("button")].find(
+        (node) => node.textContent === m.changes_more({ count: "50" }),
+      )!;
+      await f.step(() => more.click());
+      await f.step(() => row("note-80.md").focus());
+      answers.set(
+        project,
+        staged(...paths.filter((path) => path !== "note-80.md")),
+      );
+      await f.refresh();
+      expect(row("note-81.md")).toBeTruthy();
+      expect(doc.activeElement === row("note-81.md")).toBe(true);
+    } finally {
+      await f.dispose();
+    }
+  });
+
   test("inspection is passive and save shortcuts retain their origin", async () => {
     const dom = createDom();
     const restore = installDomGlobals(dom);
@@ -131,11 +551,12 @@ if (process.env.SVODE_CHANGES_DOM !== "1") {
         dom.window.document.querySelectorAll('[role="dialog"]').length,
       ).toBe(2);
       const { peek_close } = await import("@/paraglide/messages.js");
-      const changesSheet = dom.window.document.querySelectorAll(
-        '[role="dialog"]',
-      )[1]!;
+      const changesSheet =
+        dom.window.document.querySelectorAll('[role="dialog"]')[1]!;
       // × of the Changes Sheet is the shared peek Close.
-      expect(changesSheet.querySelector('[data-slot="sheet-close"]')).toBeNull();
+      expect(
+        changesSheet.querySelector('[data-slot="sheet-close"]'),
+      ).toBeNull();
       expect(
         Boolean(changesSheet.querySelector(`[aria-label="${peek_close()}"]`)),
       ).toBe(true);
@@ -1865,7 +2286,9 @@ if (process.env.SVODE_CHANGES_DOM !== "1") {
       await click(button("Commit"));
       expect(alert()).toBe(refusalText);
       expect(commits).toEqual([]);
-      expect(doc.querySelector('[data-slot="alert"][class*="destructive"]')).toBeNull();
+      expect(
+        doc.querySelector('[data-slot="alert"][class*="destructive"]'),
+      ).toBeNull();
       // Saving stays available, and the choice leaves "Changes" first.
       expect(button("Commit").disabled).toBe(false);
       await click(button("Choose version"));
@@ -1937,6 +2360,7 @@ if (process.env.SVODE_CHANGES_DOM !== "1") {
     };
     const commits: { spacePath: string; filePaths: string[] }[] = [];
     const docsRepository = "repo-docs";
+    let duringRootCommit: (() => void) | undefined;
     mockNativeIpc(
       (command, args) => {
         const input = args as {
@@ -1976,6 +2400,7 @@ if (process.env.SVODE_CHANGES_DOM !== "1") {
           files[input.spacePath] = (files[input.spacePath] ?? []).filter(
             (file) => !input.filePaths.includes(file.path),
           );
+          if (input.spacePath === "/p") duringRootCommit?.();
           return { ...base, files: files[input.spacePath] };
         }
         if (command === "git_get_user_policy") return { autoSync: false };
@@ -2068,10 +2493,14 @@ if (process.env.SVODE_CHANGES_DOM !== "1") {
         { spaceId: "docs", spacePath: "/p/docs", path: "b.md" },
       ];
       await render(session(work));
-      const reopened = doc.querySelector<HTMLElement>("[data-changes-trigger]")!;
+      const reopened = doc.querySelector<HTMLElement>(
+        "[data-changes-trigger]",
+      )!;
       const sections = () =>
         [
-          ...doc.querySelectorAll<HTMLElement>("[data-changes-session-section]"),
+          ...doc.querySelectorAll<HTMLElement>(
+            "[data-changes-session-section]",
+          ),
         ].map((node) => node.dataset.changesSessionSection);
       // The statuses and repositories of both Spaces are read as it mounts.
       for (
@@ -2087,14 +2516,34 @@ if (process.env.SVODE_CHANGES_DOM !== "1") {
       expect(reopened.getAttribute("aria-label")).toBe("Session changes: 2");
       await click(reopened);
       expect(sections()).toEqual(["repo-root", "repo-docs"]);
-      expect(doc.querySelectorAll("[data-changes-session-repository]").length).toBe(2);
+      expect(
+        doc.querySelectorAll("[data-changes-session-repository]").length,
+      ).toBe(2);
       expect(items()).toEqual(["notes/a.md", "b.md"]);
       expect(outside()).toBeNull();
+      const { useGitStore } = await import("@/features/git");
+      duringRootCommit = () => {
+        // An ordinary read of the same paths keeps the original intent.
+        useGitStore.getState().applyStatus("/p/docs", staged("b.md"));
+      };
       await click(button("Commit all"));
       expect(commits).toEqual([
         { spacePath: "/p", filePaths: ["notes/a.md"] },
         { spacePath: "/p/docs", filePaths: ["b.md"] },
       ]);
+      commits.length = 0;
+      await act(async () => {
+        useGitStore.getState().applyStatus("/p", staged("notes/a.md"));
+        useGitStore.getState().applyStatus("/p/docs", staged("b.md"));
+      });
+      duringRootCommit = () => {
+        // After a reconnect, the remaining Space needs a new explicit action.
+        useGitStore.getState().invalidateStatus("/p/docs", "refresh");
+        useGitStore.getState().applyStatus("/p/docs", staged("b.md"));
+      };
+      await click(button("Commit all"));
+      expect(commits).toEqual([{ spacePath: "/p", filePaths: ["notes/a.md"] }]);
+      expect(items()).toEqual(["b.md"]);
     } finally {
       await act(async () => {
         root.unmount();
@@ -2333,6 +2782,7 @@ if (process.env.SVODE_CHANGES_DOM !== "1") {
       ],
     };
     const asked: { spacePath: string; paths: string[] }[] = [];
+    let holdGroups: Promise<void> | undefined;
     mockNativeIpc(
       (command, args) => {
         const input = args as {
@@ -2372,7 +2822,7 @@ if (process.env.SVODE_CHANGES_DOM !== "1") {
           };
         if (command === "git_uncommitted_groups") {
           asked.push({ spacePath: input.spacePath, paths: input.paths });
-          return {
+          const result = {
             repository: "/p",
             groups: input.paths.map((path) => ({
               kind: "page",
@@ -2382,6 +2832,7 @@ if (process.env.SVODE_CHANGES_DOM !== "1") {
               hidden: [],
             })),
           };
+          return holdGroups ? holdGroups.then(() => result) : result;
         }
         if (command === "git_get_user_policy") return { autoSync: false };
         throw new Error(`Unexpected ${command}`);
@@ -2483,8 +2934,39 @@ if (process.env.SVODE_CHANGES_DOM !== "1") {
           m.changes_save_all(),
         ),
       ).toBe(true);
+      const { useGitStore, refreshGitStatus } = await import("@/features/git");
+      for (const recovery of ["pending", "reconnected", "changed"] as const) {
+        const delay = Promise.withResolvers<void>();
+        holdGroups = delay.promise;
+        await act(async () => {
+          agentButton()!.click();
+          await nextFrame(dom);
+        });
+        expect(asked.length).toBe(1);
+        await act(async () => {
+          if (recovery === "changed") {
+            useGitStore.getState().applyStatus("/p", staged("different.md"));
+          } else {
+            useGitStore.getState().invalidateStatus("/p", "refresh");
+            if (recovery === "reconnected") await refreshGitStatus("/p");
+          }
+          delay.resolve();
+          await nextFrame(dom);
+        });
+        expect(submitted).toEqual([]);
+        expect(agentButton()).toBeTruthy();
+        await act(async () => {
+          await refreshGitStatus("/p");
+        });
+        asked.length = 0;
+      }
+      const sameList = Promise.withResolvers<void>();
+      holdGroups = sameList.promise;
       await act(async () => {
         agentButton()!.click();
+        // An ordinary read on this channel can return the same list.
+        await refreshGitStatus("/p");
+        sameList.resolve();
         await nextFrame(dom);
       });
       await settle();
@@ -2542,7 +3024,6 @@ if (process.env.SVODE_CHANGES_DOM !== "1") {
 
       // Without changes there is nothing to commit with the agent.
       files["/p"] = [];
-      const { refreshGitStatus } = await import("@/features/git");
       await act(async () => {
         await refreshGitStatus("/p");
       });
@@ -2560,6 +3041,278 @@ if (process.env.SVODE_CHANGES_DOM !== "1") {
       dom.window.close();
     }
   });
+}
+
+const timeout = {
+  kind: "git_status_timed_out",
+  repository: "Research",
+  seconds: 30,
+};
+
+function staged(...paths: string[]): GitStatus {
+  return {
+    branch: "main",
+    ahead: 0,
+    behind: 0,
+    tracking: null,
+    hasStaged: paths.length > 0,
+    hasUnstaged: false,
+    hasConflicts: false,
+    files: paths.map((path) => ({ path, state: "modified" })),
+    totalFiles: paths.length,
+    omittedFiles: 0,
+  };
+}
+
+async function reconciliationFixture(locale: "en" | "ru") {
+  const dom = createDom();
+  const restore = installDomGlobals(dom);
+  const doc = dom.window.document;
+  const root = createRoot(doc.getElementById("app")!);
+  const project = "/df425";
+  const neighbor = project + "/Neighbor";
+  const reads: string[] = [];
+  const commands: string[] = [];
+  const answers = new Map<string, GitStatus | Promise<GitStatus>>();
+  mockNativeIpc(
+    (command, args) => {
+      const input = args as {
+        spacePath: string;
+        paths: string[];
+        generation: string;
+      };
+      if (command === "git_status") {
+        reads.push(input.spacePath);
+        return answers.get(input.spacePath);
+      }
+      if (command === "repository_access_get")
+        return {
+          status: "local",
+          repositoryId: input.spacePath,
+          generation: 1,
+          checkedAt: null,
+          expiresAt: null,
+          lastKnownStatus: null,
+          reason: null,
+        };
+      if (command === "git_inspection_stats")
+        return {
+          generation: input.generation,
+          items: input.paths.map((path) => ({
+            path,
+            additions: 0,
+            deletions: 0,
+          })),
+        };
+      if (command === "git_working_tree_item")
+        return {
+          ...input,
+          state: "no_content_diff",
+          before: "same",
+          after: "same",
+        };
+      commands.push(command);
+      throw new Error(`Unexpected ${command}`);
+    },
+    { shouldMockEvents: true },
+  );
+  const { ChangesControl, ChangesWindow } = await import("./changes-control");
+  const { FileGitIndicatorIcon, SpaceGitActivityIndicator } =
+    await import("@/features/git/sidebar");
+  const { TooltipProvider } = await import("@/components/ui/tooltip");
+  const { registerAgentRequests } = await import("@/features/git/app-shell");
+  const { useGitStore } = await import("@/features/git");
+  const { getLocale, setLocale } = await import("@/paraglide/runtime.js");
+  const m = await import("@/paraglide/messages.js");
+  const originalLocale = getLocale();
+  await setLocale(locale, { reload: false });
+  const release = registerAgentRequests({
+    available: async () => true,
+    submit: async () => {
+      commands.push("submit");
+      return true;
+    },
+  });
+  const step = (run: () => void | Promise<void>) =>
+    act(async () => {
+      await run();
+      await nextFrame(dom);
+    });
+  const body = () => doc.querySelector<HTMLElement>("[data-changes-body]")!;
+  const button = (selector: string) =>
+    doc.querySelector<HTMLButtonElement>(selector)!;
+  const commit = () => button("[data-changes-commit]");
+  const agent = () => button("[data-commit-with-agent]");
+  const shortcut = (shiftKey: boolean) => {
+    for (const modifier of ["metaKey", "ctrlKey"]) {
+      const event = new dom.window.KeyboardEvent("keydown", {
+        key: "s",
+        [modifier]: true,
+        shiftKey,
+        cancelable: true,
+      });
+      dom.window.dispatchEvent(event);
+      expect(event.defaultPrevented).toBe(true);
+    }
+  };
+  return {
+    dom,
+    doc,
+    m,
+    project,
+    neighbor,
+    reads,
+    commands,
+    answers,
+    step,
+    commit,
+    agent,
+    shortcut,
+    body,
+    trigger: () => button("[data-changes-trigger]"),
+    row: (path: string) => button(`[data-changes-item-trigger="${path}"]`),
+    filter: () =>
+      button('[data-changes-toolbar] [role="combobox"]').textContent,
+    mount: (origin: "main" | "peek" | "session" | "window", sidebar = false) =>
+      step(() => {
+        const scope = {
+          projectPath: project,
+          spacePath: project,
+          name: "README",
+        };
+        root.render(
+          <TooltipProvider>
+            {sidebar && (
+              <aside>
+                <div data-marker="root">
+                  <SpaceGitActivityIndicator
+                    spacePath={project}
+                    loading={false}
+                  />
+                </div>
+                <div data-marker="folder">
+                  <FileGitIndicatorIcon
+                    spacePath={project}
+                    filePath="folder/README.md"
+                    isContainer
+                  />
+                </div>
+                <div data-marker="file">
+                  <FileGitIndicatorIcon
+                    spacePath={project}
+                    filePath="folder/Diary.md"
+                  />
+                </div>
+                <div data-marker="neighbor">
+                  <FileGitIndicatorIcon
+                    spacePath={neighbor}
+                    filePath="folder/Diary.md"
+                  />
+                </div>
+                <div data-marker="editor">
+                  <FileGitIndicatorIcon
+                    spacePath={project}
+                    filePath="draft.md"
+                    pendingWrite
+                  />
+                </div>
+              </aside>
+            )}
+            {origin === "window" ? (
+              <ChangesWindow
+                open
+                onOpenChange={() => {}}
+                target={{
+                  ...scope,
+                  kind: "page",
+                  sourceShape: "file",
+                  path: "Diary.md",
+                }}
+              />
+            ) : origin === "session" ? (
+              <ChangesControl
+                target={{
+                  ...scope,
+                  kind: "session",
+                  sourceShape: "directory",
+                  path: "",
+                  work: {
+                    spaceKind: "project",
+                    files: [
+                      { spaceId: "root", spacePath: project, path: "Diary.md" },
+                      {
+                        spaceId: "neighbor",
+                        spacePath: neighbor,
+                        path: "Other.md",
+                      },
+                      {
+                        spaceId: "neighbor",
+                        spacePath: neighbor,
+                        path: "Diary.md",
+                      },
+                    ],
+                  },
+                }}
+              />
+            ) : (
+              <ChangesControl
+                origin={origin}
+                target={{
+                  ...scope,
+                  kind: "page",
+                  sourceShape: "directory",
+                  path: "README.md",
+                }}
+              />
+            )}
+          </TooltipProvider>,
+        );
+      }),
+    refresh: (spaces: string[] = [], raceActions = false) =>
+      step(async () => {
+        const notified = emitNativeTestEvent("runtime:refresh", {
+          projectPath: project,
+          spaces,
+        });
+        // The old keyboard listener and buttons still exist before React rerenders.
+        if (raceActions) {
+          shortcut(true);
+          agent().click();
+        }
+        await notified;
+      }),
+    retry: () =>
+      step(() => {
+        const retry = body().querySelector<HTMLButtonElement>(
+          '[role="alert"] button',
+        )!;
+        expect(retry.textContent).toBe(m.changes_retry());
+        retry.click();
+      }),
+    assertNoEmptyClaim() {
+      expect(body().textContent).not.toContain(m.changes_clean());
+      expect(body().textContent).not.toContain(m.changes_filter_empty());
+    },
+    async assertBlocked() {
+      expect(commit().disabled).toBe(true);
+      expect(agent().disabled).toBe(true);
+      await step(() => {
+        commit().click();
+        agent().click();
+        shortcut(true);
+      });
+      expect(commands).toEqual([]);
+    },
+    async dispose() {
+      await step(() => root.unmount());
+      release();
+      for (const path of answers.keys()) useGitStore.getState().clear(path);
+      await setLocale(originalLocale, { reload: false });
+      clearNativeMocks();
+      restore();
+      dom.window.close();
+    },
+  };
 }
 
 function createDom() {

@@ -6,6 +6,7 @@ import {
   TooltipTrigger,
 } from "@/components/ui/tooltip";
 import {
+  isGitStatusConfirmed,
   selectFileChangeIndicator,
   selectIndicator,
   selectSpaceRootChangeIndicator,
@@ -27,7 +28,7 @@ interface SpaceIndicatorProps {
  */
 export function GitIndicatorIcon({ spacePath }: SpaceIndicatorProps) {
   const state = useGitStore((s) => selectIndicator(s, spacePath));
-  return <IndicatorIcon state={state} />;
+  return <IndicatorIcon state={state} spacePath={spacePath} />;
 }
 
 interface FileIndicatorProps {
@@ -53,7 +54,7 @@ export function FileGitIndicatorIcon({
       : selectFileChangeIndicator(s, spacePath, filePath, pendingWrite),
   );
   if (state.kind === "clean") return null;
-  return <IndicatorIcon state={state} />;
+  return <IndicatorIcon state={state} spacePath={spacePath} />;
 }
 
 export function SpaceRootGitIndicatorIcon({ spacePath }: SpaceIndicatorProps) {
@@ -61,16 +62,29 @@ export function SpaceRootGitIndicatorIcon({ spacePath }: SpaceIndicatorProps) {
     selectSpaceRootChangeIndicator(s, spacePath),
   );
   if (state.kind === "clean") return null;
-  return <IndicatorIcon state={state} />;
+  return <IndicatorIcon state={state} spacePath={spacePath} />;
 }
 
 function IndicatorIcon({
   state,
+  spacePath,
 }: {
   state: GitIndicator | FileChangeIndicator;
+  spacePath: string;
 }) {
   const kind = typeof state === "string" ? state : state.kind;
-  const label = indicatorLabel(state);
+  const confirmed = useGitStore((s) => isGitStatusConfirmed(s, spacePath));
+  // An editor awaiting its first write has no Git evidence to qualify.
+  const editorOnly =
+    typeof state !== "string" &&
+    state.kind === "dirty" &&
+    state.reason === "pending_write" &&
+    state.scope === "self";
+  const stale =
+    !confirmed && !editorOnly && (kind === "dirty" || kind === "conflict");
+  const label = stale
+    ? `${indicatorLabel(state)}. ${m.git_status_last_known()}`
+    : indicatorLabel(state);
   switch (kind) {
     case "dirty":
       return (

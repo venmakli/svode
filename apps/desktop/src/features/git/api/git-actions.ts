@@ -9,7 +9,7 @@ import {
   toGitPublicationBlock,
   toGitPublicationStop,
 } from "./git-sync-error";
-import { useGitStore } from "../model";
+import { isGitStatusConfirmed, useGitStore } from "../model";
 import {
   commitGitAll,
   commitGitFile,
@@ -297,17 +297,21 @@ export async function commitSaveScopeAndMaybeSync(
   extraPaths: string[],
   projectPath?: string,
 ): Promise<GitCommitResult | null> {
-  try {
-    await refreshGitStatus(spacePath);
-  } catch (err) {
-    console.error("git_status before scoped save failed:", err);
-  }
-
-  const filePaths = dirtyPathsForGitSaveScope(
-    useGitStore.getState().statuses[spacePath],
-    scope,
-    extraPaths,
-  );
+  const previous = useGitStore.getState().statuses[spacePath];
+  const refresh = refreshGitStatus(spacePath);
+  const current = useGitStore.getState().captureStatus(spacePath);
+  await refresh;
+  if (!current()) return null;
+  const state = useGitStore.getState();
+  // A file event can supersede this read while its replacement is still
+  // queued. Every applied snapshot is a new object; never reuse the old one.
+  // Explicit paths just written by the editor are independent of this list.
+  const status =
+    state.statuses[spacePath] !== previous &&
+    isGitStatusConfirmed(state, spacePath)
+      ? state.statuses[spacePath]
+      : undefined;
+  const filePaths = dirtyPathsForGitSaveScope(status, scope, extraPaths);
   return commitPathsAndMaybeSync(spacePath, filePaths, projectPath);
 }
 

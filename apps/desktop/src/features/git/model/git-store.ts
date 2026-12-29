@@ -549,6 +549,17 @@ function repositoryState<T>(
 }
 
 /** Convenience derived selectors. */
+export function isGitStatusConfirmed(
+  state: Pick<GitState, "statuses" | "statusPending" | "statusErrors">,
+  path: string,
+) {
+  return Boolean(
+    state.statuses[path] &&
+    !state.statusPending[path] &&
+    !state.statusErrors[path],
+  );
+}
+
 export type GitIndicator =
   | "clean"
   | "dirty"

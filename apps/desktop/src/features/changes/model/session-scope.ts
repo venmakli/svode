@@ -1,4 +1,9 @@
-import { normalizeGitStatusPath, type GitStatus } from "@/features/git";
+import {
+  isGitStatusConfirmed,
+  normalizeGitStatusPath,
+  type GitStatus,
+  type useGitStore,
+} from "@/features/git";
 import type { ChangesTarget } from "./scope";
 
 /** The uncommitted work of a session in one Space. */
@@ -36,10 +41,33 @@ export interface SessionArea {
 
 export function sessionWorkSpaces(target: ChangesTarget): string[] {
   const spaces = [target.spacePath];
+  if (target.kind !== "session") return spaces;
   for (const file of target.work?.files ?? []) {
     if (!spaces.includes(file.spacePath)) spaces.push(file.spacePath);
   }
   return spaces;
+}
+
+/** Recheck the live snapshot when an action or a recovery continuation runs. */
+export function changesConfirmed(
+  target: ChangesTarget,
+  state: ReturnType<typeof useGitStore.getState>,
+) {
+  return sessionWorkSpaces(target).every((path) =>
+    isGitStatusConfirmed(state, path),
+  );
+}
+
+/** Unchanged paths can legitimately be read again within the same connection. */
+export function captureChangesStatus(
+  target: ChangesTarget,
+  state: ReturnType<typeof useGitStore.getState>,
+) {
+  const checks = sessionWorkSpaces(target).map((path) =>
+    state.captureStatus(path),
+  );
+  return (next: ReturnType<typeof useGitStore.getState>) =>
+    checks.every((check) => check()) && changesConfirmed(target, next);
 }
 
 /** Every Space part of the area, section after section. */

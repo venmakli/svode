@@ -1,32 +1,45 @@
-import { useMemo, useRef, type ReactNode, type RefObject } from "react";
-import { Alert, AlertDescription } from "@/components/ui/alert";
+import { useMemo, useState, type ReactNode } from "react";
+import { createPortal } from "react-dom";
 import { Button } from "@/components/ui/button";
+import { Empty, EmptyHeader, EmptyTitle } from "@/components/ui/empty";
 import {
   SheetDescription,
   SheetHeader,
   SheetTitle,
 } from "@/components/ui/sheet";
 import {
-  refreshGitStatus,
+  gitStatusFileAt,
   useGitConflictKinds,
-  useGitStore,
   type GitStatus,
 } from "@/features/git";
 import { useSpace } from "@/features/space";
 import * as m from "@/paraglide/messages.js";
-import { useChangesAccordion } from "../hooks/use-changes-accordion";
+import {
+  useChangesAccordion,
+  useChangesList,
+} from "../hooks/use-changes-accordion";
 import { useChangesStats } from "../hooks/use-changes-stats";
+import type { ChangesStatus } from "../hooks/use-session-area";
 import type { ItemReader } from "../model/item-reader";
+import {
+  filterChanges,
+  summarizeChanges,
+  type ChangesFilter,
+} from "../model/list-summary";
 import type { ChangesTarget, InspectionScope } from "../model/scope";
 import {
   sessionAreaParts,
-  sessionWorkSpaces,
   type SessionArea,
   type SessionAreaPart,
 } from "../model/session-scope";
 import { ChangesBody } from "./changes-body";
 import { ChangesItemList } from "./changes-item-list";
-import { changesCount } from "./changes-toolbar";
+import { ChangesStatusNotices } from "./changes-status-notices";
+import {
+  ChangesFilterSelect,
+  ChangesSummary,
+  changesCount,
+} from "./changes-toolbar";
 
 /**
  * The "Changes" of a chat session (Stage 11 1.7): the uncommitted files of
@@ -37,17 +50,18 @@ export function SessionChangesBody({
   open,
   target,
   area,
+  view,
   reader,
   onShowSpace,
 }: {
   open: boolean;
   target: ChangesTarget;
   area: SessionArea;
+  view: ChangesStatus;
   reader: ItemReader;
   onShowSpace: () => void;
 }) {
-  const statuses = useGitStore((state) => state.statuses);
-  const errors = useGitStore((state) => state.statusErrors);
+  const own = view.snapshots[0];
   const outside =
     area.outside > 0 ? (
       <div className="px-4 py-2">
@@ -60,31 +74,18 @@ export function SessionChangesBody({
         >
           {m.changes_session_outside({
             name: target.name,
-            count: changesCount(
-              area.outside,
-              (statuses[target.spacePath]?.omittedFiles ?? 0) > 0,
-            ),
+            count: changesCount(area.outside, own.status?.omittedFiles > 0),
           })}
         </Button>
       </div>
     ) : null;
-  const parts = sessionAreaParts(area);
-  // One Space of the work keeps the full list of a scope with its filter.
-  const single = parts.length <= 1;
-  const spacePath = parts[0]?.spacePath ?? target.spacePath;
-  const scope = useMemo<InspectionScope>(
-    () => ({ kind: "repository", spacePath, path: "" }),
-    [spacePath],
-  );
-  if (single)
+  // The number of rows can change on each refresh. Keep each Space's list
+  // mounted as long as it has rows, including when its last sibling vanishes.
+  if (view.snapshots.length === 1)
     return (
       <ChangesBody
-        key={spacePath}
         open={open}
-        scope={scope}
-        status={statuses[spacePath]}
-        error={errors[spacePath]}
-        paths={parts[0]?.paths ?? []}
+        view={view}
         reader={reader}
         name={m.changes_session_title()}
         after={outside}
@@ -95,8 +96,7 @@ export function SessionChangesBody({
       open={open}
       target={target}
       area={area}
-      statuses={statuses}
-      failed={sessionWorkSpaces(target).filter((path) => errors[path])}
+      view={view}
       reader={reader}
       after={outside}
     />
@@ -107,30 +107,61 @@ function SessionSections({
   open,
   target,
   area,
-  statuses,
-  failed,
+  view,
   reader,
   after,
 }: {
   open: boolean;
   target: ChangesTarget;
   area: SessionArea;
-  statuses: Readonly<Record<string, GitStatus | undefined>>;
-  failed: string[];
+  view: ChangesStatus;
   reader: ItemReader;
   after: ReactNode;
 }) {
-  const body = useRef<HTMLDivElement>(null);
+  const { body, filter, onFilterChange, onFocusCapture, onBlurCapture } =
+    useChangesList();
+  const [summary, setSummary] = useState<HTMLSpanElement | null>(null);
   const rootSpaces = useSpace((state) => state.rootSpaces);
   const childSpaces = useSpace((state) => state.spaces);
   const nameOf = (spacePath: string) =>
     [...rootSpaces, ...childSpaces].find((space) => space.path === spacePath)
       ?.name ?? (spacePath === target.spacePath ? target.name : spacePath);
+  const { snapshots, confirmed, incomplete } = view;
+  const statuses = new Map(snapshots.map((s) => [s.spacePath, s.status]));
+  const parts = sessionAreaParts(area);
+  const matching = new Set<string>();
+  const counts = {
+    all: view.paths.length,
+    modified: 0,
+    deleted: 0,
+    untracked: 0,
+    conflict: 0,
+  };
+  for (const part of parts) {
+    for (const path of part.paths) {
+      const file = gitStatusFileAt(statuses.get(part.spacePath), path);
+      if (!file) continue;
+      counts[file.state]++;
+      if (filter === "all" || file.state === filter)
+        matching.add(part.spacePath);
+    }
+  }
   return (
     <>
       <SheetHeader className="shrink-0 pt-3 pr-12">
-        <div className="flex min-h-7 items-center gap-3">
+        <div className="flex min-h-7 items-center gap-3" data-changes-toolbar>
           <SheetTitle>{m.changes_title()}</SheetTitle>
+          <span ref={setSummary} className="contents" />
+          {snapshots.some(({ status }) => status) && (
+            <ChangesFilterSelect
+              className="ml-auto"
+              filter={filter}
+              onFilterChange={onFilterChange}
+              counts={counts}
+              confirmed={confirmed}
+              incomplete={incomplete}
+            />
+          )}
         </div>
         <SheetDescription className="truncate">
           {m.changes_session_title()}
@@ -142,50 +173,58 @@ function SessionSections({
           tabIndex={-1}
           className="min-h-0 flex-1 overflow-y-auto overflow-x-hidden"
           data-changes-body
+          onFocusCapture={onFocusCapture}
+          onBlurCapture={onBlurCapture}
         >
-          {failed.map((spacePath) => (
-            <Alert key={spacePath} className="mx-4 mb-2 w-auto">
-              <AlertDescription>
-                {nameOf(spacePath)}: {m.changes_repository_failed()}
-              </AlertDescription>
-              <Button
-                variant="outline"
-                onClick={() => void refreshGitStatus(spacePath)}
+          <ChangesStatusNotices view={view} nameOf={nameOf} />
+          {confirmed && !incomplete && counts[filter] === 0 && (
+            <Empty>
+              <EmptyHeader>
+                <EmptyTitle>
+                  {counts.all === 0
+                    ? m.changes_clean()
+                    : m.changes_filter_empty()}
+                </EmptyTitle>
+              </EmptyHeader>
+            </Empty>
+          )}
+          {/* Repository IDs can disappear during recovery. Keep the same
+              Space mounted even when the grouping changes temporarily. */}
+          {area.sections.flatMap((section) =>
+            section.parts.map((part, index) => (
+              <section
+                key={part.spacePath}
+                hidden={
+                  !section.parts.some(({ spacePath }) =>
+                    matching.has(spacePath),
+                  )
+                }
+                aria-label={
+                  area.sections.length > 1 ? nameOf(part.spacePath) : undefined
+                }
+                data-changes-session-section={
+                  index === 0 ? section.repository : undefined
+                }
               >
-                {m.changes_retry()}
-              </Button>
-            </Alert>
-          ))}
-          {area.sections.map((section) => (
-            <section
-              key={section.repository}
-              aria-label={
-                area.sections.length > 1
-                  ? nameOf(section.parts[0].spacePath)
-                  : undefined
-              }
-              data-changes-session-section={section.repository}
-            >
-              {area.sections.length > 1 ? (
-                <h3
-                  data-changes-session-repository
-                  className="px-4 pt-3 pb-1 text-xs font-medium text-muted-foreground"
-                >
-                  {nameOf(section.parts[0].spacePath)}
-                </h3>
-              ) : null}
-              {section.parts.map((part) => (
+                {index === 0 && area.sections.length > 1 ? (
+                  <h3
+                    data-changes-session-repository
+                    className="px-4 pt-3 pb-1 text-xs font-medium text-muted-foreground"
+                  >
+                    {nameOf(part.spacePath)}
+                  </h3>
+                ) : null}
                 <SessionPart
-                  key={part.spacePath}
-                  body={body}
                   part={part}
                   name={nameOf(part.spacePath)}
-                  status={statuses[part.spacePath]!}
+                  status={statuses.get(part.spacePath)!}
                   reader={reader}
+                  filter={filter}
+                  summary={confirmed && parts.length === 1 ? summary : null}
                 />
-              ))}
-            </section>
-          ))}
+              </section>
+            )),
+          )}
           {after}
         </div>
       ) : null}
@@ -195,17 +234,19 @@ function SessionSections({
 
 /** The uncommitted work of the session in one Space of a section. */
 function SessionPart({
-  body,
   part,
   name,
   status,
   reader,
+  filter,
+  summary,
 }: {
-  body: RefObject<HTMLDivElement | null>;
   part: SessionAreaPart;
   name: string;
   status: GitStatus;
   reader: ItemReader;
+  filter: ChangesFilter;
+  summary: HTMLSpanElement | null;
 }) {
   const scope = useMemo<InspectionScope>(
     () => ({ kind: "repository", spacePath: part.spacePath, path: "" }),
@@ -214,14 +255,17 @@ function SessionPart({
   const conflicts = useGitConflictKinds(part.spacePath, status);
   // A conflict of several paths is one item, at its entry.
   const paths = part.paths.filter((path) => !conflicts.partners.has(path));
-  const accordion = useChangesAccordion(paths, body);
+  const files = new Map(status.files.map((file) => [file.path, file]));
+  const filtered = filterChanges(paths, files, filter);
+  const accordion = useChangesAccordion(paths, filtered.paths, filter);
   const stats = useChangesStats(scope, status, paths);
   return (
-    <div
-      data-changes-session-part={part.spacePath}
-      onFocusCapture={(event) => accordion.onFocus(event.target as HTMLElement)}
-      onBlurCapture={(event) => accordion.onBlur(event.relatedTarget)}
-    >
+    <div data-changes-session-part={part.spacePath}>
+      {summary &&
+        createPortal(
+          <ChangesSummary summary={summarizeChanges(filtered.paths, stats)} />,
+          summary,
+        )}
       <ChangesItemList
         accordion={accordion}
         scope={scope}
