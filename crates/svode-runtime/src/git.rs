@@ -475,8 +475,15 @@ mod tests {
             assert!(!operation.uses_channel_stream());
         }
         assert!(Operation::lookup("git_save_http_credentials").is_none());
-        assert_eq!(declared - actual_credentials.len(), 46);
-        assert_eq!(declared, 52);
+        for name in ["git_status", "git_auto_version"] {
+            let operation = Operation::lookup(name).unwrap();
+            assert_eq!(operation.capability(), Capability::Git);
+            assert_eq!(operation.scope(), Scope::Space);
+            assert_eq!(operation.kind(), Kind::Read);
+            assert!(!operation.uses_channel_stream());
+        }
+        assert_eq!(declared - actual_credentials.len(), 47);
+        assert_eq!(declared, 53);
         let streams = Operation::ALL
             .iter()
             .filter(|operation| operation.uses_channel_stream())
@@ -501,7 +508,7 @@ mod tests {
                 "repository_access_activate"
             ])
         );
-        assert_eq!(declared + access::Operation::ALL.len(), 55);
+        assert_eq!(declared + access::Operation::ALL.len(), 56);
 
         use crate::project_provisioning::Operation as Provisioning;
         assert_eq!(
