@@ -38,9 +38,9 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
 pub const BOOTSTRAP_TIMEOUT: Duration = Duration::from_secs(40);
 #[cfg(unix)]
 pub const DESKTOP_BOOTSTRAP_ENV: &str = "SVODE_DESKTOP_BOOTSTRAP";
-// Neither endpoint discovery nor an installation lock proves a ready peer.
+// Fixtures and concurrent owners retain the short pipe discovery window.
 #[cfg(any(windows, test))]
-const WINDOWS_REGISTRATION_TIMEOUT: Duration = Duration::from_secs(12);
+const WINDOWS_DISCOVERY_TIMEOUT: Duration = Duration::from_secs(12);
 
 #[derive(Debug, thiserror::Error)]
 pub enum ControlError {
@@ -185,9 +185,11 @@ enum Join<'a> {
 
 #[cfg(any(windows, test))]
 impl Join<'_> {
-    fn startup_deadline(self, peer_pid: u32, budget: Duration) -> Option<Instant> {
+    fn startup_deadline(self, peer_pid: u32) -> Option<Instant> {
         match self {
-            Self::Spawned { pid, started_at } if pid == peer_pid => Some(started_at + budget),
+            Self::Spawned { pid, started_at } if pid == peer_pid => {
+                Some(started_at + BOOTSTRAP_TIMEOUT)
+            }
             _ => None,
         }
     }
@@ -207,7 +209,7 @@ async fn check_initial_image<T, F>(
 where
     F: Future<Output = Result<T, ControlError>> + Send,
 {
-    let Some(deadline) = intent.startup_deadline(peer_pid, WINDOWS_REGISTRATION_TIMEOUT) else {
+    let Some(deadline) = intent.startup_deadline(peer_pid) else {
         return check().await;
     };
     loop {
@@ -216,10 +218,7 @@ where
                 if error.code == "INSTALL_UPDATE_IN_PROGRESS" =>
             {
                 let retry = Instant::now() + Duration::from_millis(30);
-                if retry >= deadline {
-                    return Err(error.into());
-                }
-                tokio::time::sleep_until(retry).await;
+                tokio::time::sleep_until(retry.min(deadline)).await;
                 if Instant::now() >= deadline {
                     return Err(error.into());
                 }
@@ -240,7 +239,7 @@ async fn connect_interface(
     // answer Hello until recovery finishes. Keep this one checked pipe and
     // spend only the remaining launch budget. Never retry a handshake.
     let deadline = installed_pid
-        .and_then(|pid| intent.startup_deadline(pid, BOOTSTRAP_TIMEOUT))
+        .and_then(|pid| intent.startup_deadline(pid))
         .unwrap_or_else(|| Instant::now() + CONNECT_TIMEOUT);
     if Instant::now() >= deadline {
         return Err(ControlError::OwnerUnavailable);
@@ -815,32 +814,67 @@ impl LocalControl {
             Err(error) => return Err(error),
         };
 
-        let started_at = Instant::now();
-        let deadline = started_at + WINDOWS_REGISTRATION_TIMEOUT;
+        let intent = match candidate.as_ref().and_then(|child| child.id()) {
+            Some(pid) if self.installed => Join::Spawned {
+                pid,
+                started_at: Instant::now(),
+            },
+            _ => Join::Existing,
+        };
+        let client = wait_for_windows_server(intent, || self.join(intent), async {
+            match candidate.as_mut() {
+                Some(child) => child.wait().await,
+                None => std::future::pending().await,
+            }
+        })
+        .await?;
+        running(client).await
+    }
+}
+
+// Monitor the detached child even during registration and Welcome. Cancellation
+// drops the pipe and process handle, never the server or its project work.
+#[cfg(any(windows, test))]
+async fn wait_for_windows_server<T, F>(
+    intent: Join<'_>,
+    mut join: impl FnMut() -> F,
+    exited: impl Future<Output = io::Result<std::process::ExitStatus>>,
+) -> Result<T, ControlError>
+where
+    F: Future<Output = Result<Option<T>, ControlError>>,
+{
+    let deadline = match intent {
+        Join::Spawned { started_at, .. } => started_at + BOOTSTRAP_TIMEOUT,
+        _ => Instant::now() + WINDOWS_DISCOVERY_TIMEOUT,
+    };
+    let discover = async {
         loop {
-            let intent = match candidate.as_ref().and_then(|child| child.id()) {
-                Some(pid) if self.installed => Join::Spawned { pid, started_at },
-                _ => Join::Existing,
-            };
-            match self.join(intent).await {
-                Ok(Some(client)) => return running(client).await,
+            match join().await {
+                Ok(Some(client)) => return Ok(client),
                 Ok(None) | Err(ControlError::OwnerUnavailable) => {}
                 Err(error) => return Err(error),
             }
-            if let Some(child) = candidate.as_mut()
-                && let Some(exit) = child.try_wait().map_err(ControlError::Bootstrap)?
-            {
-                return Err(ControlError::Bootstrap(io::Error::other(format!(
-                    "The on-demand runtime exited without a verified channel: {exit}"
-                ))));
-            }
+            tokio::time::sleep_until((Instant::now() + Duration::from_millis(30)).min(deadline))
+                .await;
             if Instant::now() >= deadline {
-                // The spawned process may have become live; neither timeout
-                // nor caller cancellation grants permission to terminate it.
                 return Err(ControlError::OwnerUnavailable);
             }
-            sleep(Duration::from_millis(30)).await;
         }
+    };
+    tokio::select! {
+        exit = exited => {
+            let exit = exit.map_err(ControlError::Bootstrap)?;
+            Err(ControlError::Bootstrap(io::Error::other(format!(
+                "The on-demand runtime exited without a verified channel: {exit}"
+            ))))
+        }
+        result = async {
+            if matches!(intent, Join::Spawned { .. }) {
+                tokio::time::timeout_at(deadline, discover).await?
+            } else {
+                discover.await
+            }
+        } => result,
     }
 }
 
@@ -1226,9 +1260,21 @@ mod tests {
         let (io, server) = duplex(8192);
         let started_at = Instant::now();
         let intent = Join::Spawned { pid: 7, started_at };
-        // The installed child can bind early, then spend more than twelve
-        // seconds on registration and recovery of the saved projects.
-        sleep(Duration::from_secs(6)).await;
+        // The pipe itself appears after the old discovery timeout.
+        let mut pipe = Some(io);
+        let io = wait_for_windows_server(
+            intent,
+            || {
+                ready(if started_at.elapsed() < Duration::from_secs(15) {
+                    Err(ControlError::OwnerUnavailable)
+                } else {
+                    Ok(pipe.take())
+                })
+            },
+            std::future::pending(),
+        )
+        .await
+        .unwrap();
         let serving = async {
             sleep(Duration::from_secs(9)).await;
             serve_channel(
@@ -1282,15 +1328,77 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn bootstrap_registration_contention_and_welcome_share_one_deadline() {
+        let started_at = Instant::now();
+        let intent = Join::Spawned { pid: 7, started_at };
+        let registered = check_initial_image(intent, 7, || {
+            ready(if started_at.elapsed() < Duration::from_secs(15) {
+                Err(contention())
+            } else {
+                Ok(42)
+            })
+        })
+        .await
+        .unwrap();
+        assert_eq!(registered, 42);
+        assert!(started_at.elapsed() < BOOTSTRAP_TIMEOUT);
+
+        let (io, mut server) = tokio::io::duplex(8192);
+        let control = LocalControl::installed("fixture", "test");
+        let result = connect_interface(io, control.hello(), intent, Some(7)).await;
+        assert!(matches!(result, Err(ControlError::Timeout(_))));
+        assert!(started_at.elapsed().abs_diff(BOOTSTRAP_TIMEOUT) <= Duration::from_millis(1));
+        use crate::framing::read_frame;
+        assert!(read_frame(&mut server).await.unwrap().is_some());
+        assert!(read_frame(&mut server).await.unwrap().is_none());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn bootstrap_stops_on_exit_even_during_registration() {
+        let started_at = Instant::now();
+        let intent = Join::Spawned { pid: 7, started_at };
+        let result = wait_for_windows_server(
+            intent,
+            || check_initial_image::<Option<()>, _>(intent, 7, || ready(Err(contention()))),
+            async {
+                sleep(Duration::from_secs(1)).await;
+                Ok(std::process::ExitStatus::default())
+            },
+        )
+        .await;
+        assert!(matches!(result, Err(ControlError::Bootstrap(_))));
+        assert!(started_at.elapsed() < Duration::from_secs(2));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn bootstrap_limits_pipe_wait_to_the_original_launch_budget() {
+        for installed in [true, false] {
+            let started_at = Instant::now();
+            let (intent, limit) = if installed {
+                (Join::Spawned { pid: 7, started_at }, BOOTSTRAP_TIMEOUT)
+            } else {
+                (Join::Existing, WINDOWS_DISCOVERY_TIMEOUT)
+            };
+            let result =
+                wait_for_windows_server(intent, || ready(Ok(None::<()>)), std::future::pending())
+                    .await;
+            assert!(matches!(
+                result,
+                Err(ControlError::Timeout(_) | ControlError::OwnerUnavailable)
+            ));
+            assert!(started_at.elapsed().abs_diff(limit) <= Duration::from_millis(1));
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn slow_inventory_does_not_extend_the_registration_wait() {
         let started_at = Instant::now();
         let intent = Join::Spawned { pid: 7, started_at };
-        sleep(Duration::from_secs(11)).await;
+        sleep(Duration::from_secs(39)).await;
         let result = check_initial_image::<(), _>(intent, 7, || ready(Err(contention()))).await;
         assert!(matches!(result, Err(ControlError::Installation(_))));
         let elapsed = Instant::now() - started_at;
-        assert!(elapsed >= Duration::from_millis(11_970));
-        assert!(elapsed <= Duration::from_secs(12));
+        assert!(elapsed.abs_diff(BOOTSTRAP_TIMEOUT) <= Duration::from_millis(1));
     }
 
     #[tokio::test]
@@ -1312,7 +1420,7 @@ mod tests {
             Join::Spawned { pid: 8, started_at },
             Join::Spawned {
                 pid: 7,
-                started_at: Instant::now() - WINDOWS_REGISTRATION_TIMEOUT,
+                started_at: Instant::now() - BOOTSTRAP_TIMEOUT,
             },
         ] {
             let mut first = Some(contention());
