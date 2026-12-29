@@ -44,6 +44,15 @@ type OutcomeReceiver = watch::Receiver<Option<Arc<Result<String, RuntimeError>>>
 pub(crate) struct OperationOutcomes(Mutex<HashMap<ScopedKey, Record>>);
 
 impl OperationOutcomes {
+    /// A hint for ordering new admissions only. Matching the actual target,
+    /// operation and parameters remains atomic in accept.
+    pub(crate) fn contains(&self, caller: &Connection, key: OperationKey) -> bool {
+        self.0
+            .lock()
+            .unwrap()
+            .contains_key(&ScopedKey::new(caller, key))
+    }
+
     pub(crate) fn accept(
         &self,
         caller: &Connection,

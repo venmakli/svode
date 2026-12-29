@@ -606,6 +606,25 @@ impl Server<'_> {
                         },
                     );
                     let creating_space = operation == crate::spaces::Operation::CreateSpace.name();
+                    // Order new local folder admissions with publication. A topology
+                    // writer holds this guard from before setting changing through
+                    // clearing it. Keep it through the ordinary atomic admission,
+                    // never through execution (the handler needs it too).
+                    #[cfg(any(target_os = "macos", target_os = "linux", windows))]
+                    let publication = if operation
+                        == svode_protocol::routing::names::OPEN_FOLDER_OPERATION
+                        && self.caller.is_current_local_interface(self.runtime)
+                        && let Some(gate) = self
+                            .registry
+                            .lifecycle
+                            .as_ref()
+                            .and_then(|owner| owner.startup_gate())
+                        && !self.runtime.outcomes.contains(self.caller, key)
+                    {
+                        Some(gate.catalogue_publication().await)
+                    } else {
+                        None
+                    };
                     let result = self.runtime.outcomes.accept(
                         self.caller,
                         key,
@@ -628,6 +647,8 @@ impl Server<'_> {
                             }))
                         },
                     )?;
+                    #[cfg(any(target_os = "macos", target_os = "linux", windows))]
+                    drop(publication);
                     cancellable.store(false, Ordering::Relaxed);
                     return match outcomes::wait(result).await {
                         Err(RuntimeError::OperationOutcomeUnknown) if creating_space => {
@@ -975,3 +996,6 @@ impl Replies<'_> {
         Ok(())
     }
 }
+
+#[cfg(all(test, any(target_os = "macos", target_os = "linux", windows)))]
+mod folder_tests;
