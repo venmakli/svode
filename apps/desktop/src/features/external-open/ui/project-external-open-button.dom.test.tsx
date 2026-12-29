@@ -46,6 +46,11 @@ if (process.env.SVODE_EXTERNAL_OPEN_DOM !== "1") {
       value,
     });
   }
+  globalThis.ResizeObserver ??= class {
+    observe() {}
+    unobserve() {}
+    disconnect() {}
+  };
   dom.window.matchMedia = (() => ({
     matches: false,
     addEventListener() {},
@@ -310,11 +315,6 @@ if (process.env.SVODE_EXTERNAL_OPEN_DOM !== "1") {
       await import("@/components/ui/dropdown-menu");
     const { OpenWithControl } = await import("@/features/external-open");
     installed = [VSCODE, FINDER];
-    globalThis.ResizeObserver ??= class {
-      observe() {}
-      unobserve() {}
-      disconnect() {}
-    };
     const runs: string[] = [];
     function objectGroup(pending = false) {
       return {
