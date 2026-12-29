@@ -25,7 +25,9 @@ use svode_runtime::lifecycle::{
     BootStart, LoginSurvival, RuntimeMode, StopOutcome, Supervisor, Work,
 };
 use svode_runtime::local::control::{request_stop, status};
-use svode_runtime::local::{self, LocalError, LocalOwner, Placement, control::LocalControl};
+use svode_runtime::local::{
+    self, LocalError, LocalOwner, OwnerIdentity, Placement, control::LocalControl,
+};
 use tokio::io::AsyncReadExt;
 use tokio::process::{Child, Command};
 use tokio::time::{sleep, timeout};
@@ -403,7 +405,7 @@ fn fixture_foreign_owner() {
     let host = RuntimeHost::open(Path::new(&config)).unwrap();
     let owner = LocalOwner::embedded(&host).unwrap();
     let _lease = owner.claim_project(&project).unwrap();
-    fs::write(ready, b"owned").unwrap();
+    fs::write(ready, serde_json::to_vec(&owner.identity()).unwrap()).unwrap();
     loop {
         std::thread::park();
     }
@@ -423,6 +425,21 @@ fn project_records(config: &Path) -> HashSet<PathBuf> {
         .collect()
 }
 
+fn standalone(client: &ChannelClient) -> OwnerIdentity {
+    OwnerIdentity {
+        instance_id: client.hello().instance_id,
+        placement: Placement::Standalone,
+    }
+}
+
+fn assert_claimed_by(observer: &LocalOwner, path: &Path, expected: OwnerIdentity) {
+    assert_eq!(observer.project_owner(path).unwrap(), Some(expected));
+    assert!(matches!(
+        observer.claim_project(path),
+        Err(LocalError::ProjectOwned(actual)) if actual == expected
+    ));
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn actual_windows_server_admits_exact_copies_and_recovers_only_after_owner_exit() {
     timeout(Duration::from_secs(110), async {
@@ -430,14 +447,12 @@ async fn actual_windows_server_admits_exact_copies_and_recovers_only_after_owner
         let fixture = tempfile::tempdir().unwrap();
         let a = fixture.path().join("a");
         let b = fixture.path().join("b");
-        let busy = fixture.path().join("busy");
         make_project(&a, "First copy body");
         make_project(&b, "Second copy body");
-        make_project(&busy, "Unavailable copy");
         let host = RuntimeHost::open(installation.config()).unwrap();
         let first = register(&installation, &host, &a, "first");
         let second = register(&installation, &host, &b, "second");
-        let busy_address = register(&installation, &host, &busy, "busy");
+        assert_ne!(first.project_id, second.project_id);
         let before = fs::read(registry::file(installation.config())).unwrap();
         installation.seed_server_profile().await;
         let observer = LocalOwner::embedded(&host).unwrap();
@@ -445,17 +460,42 @@ async fn actual_windows_server_admits_exact_copies_and_recovers_only_after_owner
         assert!(control.join_only().await.unwrap().is_none());
 
         let (mut server, client) = elect_two(&installation, &control).await;
-        let old = client.hello().instance_id;
+        let owner = standalone(&client);
+        let old = owner.instance_id;
         let other_client = control.join_only().await.unwrap().unwrap();
         assert_eq!(other_client.hello().instance_id, old);
         assert_eq!(client.caller_identity(), host.identity().owner());
         assert_eq!(client.hello().machine.id, host.identity().machine.id);
         assert_eq!(client.hello().projection, Projection::Interface);
-        assert_eq!(control.status().await.unwrap().unwrap().guarantees.supervisor, Supervisor::Foreground);
+        assert_eq!(
+            control
+                .status()
+                .await
+                .unwrap()
+                .unwrap()
+                .guarantees
+                .supervisor,
+            Supervisor::Foreground
+        );
         assert!(observer.instance_alive(old).unwrap());
-        assert!(client.hello().capabilities.contains(&Capability::LocalProjectOpen));
-        assert!(client.hello().capabilities.contains(&Capability::ProjectProvisioning));
-        assert!(!client.hello().capabilities.contains(&Capability::ProjectSelection));
+        assert!(
+            client
+                .hello()
+                .capabilities
+                .contains(&Capability::LocalProjectOpen)
+        );
+        assert!(
+            client
+                .hello()
+                .capabilities
+                .contains(&Capability::ProjectProvisioning)
+        );
+        assert!(
+            !client
+                .hello()
+                .capabilities
+                .contains(&Capability::ProjectSelection)
+        );
 
         // A private OS-local channel does not imply the SSH owner-device projection.
         let result = ChannelClient::connect_owner(
@@ -465,29 +505,141 @@ async fn actual_windows_server_admits_exact_copies_and_recovers_only_after_owner
                 client_class: ClientClass::Desktop,
                 build: "windows-fixture".into(),
             },
-            DeviceIdentity { id: host.identity().instance_id, name: "foreign device".into() },
+            DeviceIdentity {
+                id: host.identity().instance_id,
+                name: "foreign device".into(),
+            },
             None,
-        ).await;
-        assert!(matches!(result, Err(ChannelError::Rejected(Rejection::OwnerIdentityUnavailable))));
+        )
+        .await;
+        assert!(matches!(
+            result,
+            Err(ChannelError::Rejected(Rejection::OwnerIdentityUnavailable))
+        ));
 
         for (path, address) in [(&a, &first), (&b, &second)] {
+            assert_claimed_by(&observer, path, owner);
             assert!(!path.join(".svode/index.db").exists());
-            assert!(matches!(page(&client, address).await, Err(ChannelError::Operation(RuntimeError::AddressDenied))));
-            assert!(observer.project_owner(path).unwrap().is_none());
+            assert!(matches!(
+                page(&client, address).await,
+                Err(ChannelError::Operation(RuntimeError::AddressDenied))
+            ));
+            assert_claimed_by(&observer, path, owner);
+            assert!(!path.join(".svode/index.db").exists());
         }
         let case_alias = fixture.path().join("A");
-        let alias = if case_alias.is_dir() { case_alias } else { a.join(".") };
+        let alias = if case_alias.is_dir() {
+            case_alias
+        } else {
+            a.join(".")
+        };
+        assert_eq!(
+            registry::find_by_path(installation.config(), &alias)
+                .unwrap()
+                .id,
+            first.project_id
+        );
+        assert_claimed_by(&observer, &alias, owner);
         assert_eq!(open(&client, &alias).await.unwrap(), first);
-        assert_eq!(page(&client, &first).await.unwrap()["body"], "First copy body");
-        assert!(matches!(page(&other_client, &second).await, Err(ChannelError::Operation(RuntimeError::AddressDenied))));
+        assert_eq!(
+            page(&client, &first).await.unwrap()["body"],
+            "First copy body"
+        );
+        assert!(matches!(
+            page(&other_client, &second).await,
+            Err(ChannelError::Operation(RuntimeError::AddressDenied))
+        ));
         assert_eq!(open(&other_client, &b).await.unwrap(), second);
-        assert_eq!(page(&other_client, &second).await.unwrap()["body"], "Second copy body");
+        assert_eq!(
+            page(&other_client, &second).await.unwrap()["body"],
+            "Second copy body"
+        );
         assert_eq!(open(&other_client, &a).await.unwrap(), first);
         for path in [&a, &b] {
             assert!(path.join(".svode/index.db").is_file());
-            assert!(matches!(observer.claim_project(path), Err(LocalError::ProjectOwned(owner)) if owner.instance_id == old && owner.placement == Placement::Standalone));
+            assert_claimed_by(&observer, path, owner);
         }
 
+        // The OS releases the physical leases after an actual process crash,
+        // not after a disconnected client or stale owner evidence.
+        drop(other_client);
+        assert!(observer.instance_alive(old).unwrap());
+        for path in [&a, &b] {
+            assert_claimed_by(&observer, path, owner);
+        }
+        assert_eq!(
+            fs::read(registry::file(installation.config())).unwrap(),
+            before
+        );
+        server.kill().await.unwrap();
+        assert!(!observer.instance_alive(old).unwrap());
+        for path in [&a, &b] {
+            assert!(observer.project_owner(path).unwrap().is_none());
+        }
+        assert!(control.join_only().await.unwrap().is_none());
+        assert!(page(&client, &first).await.is_err());
+        drop(client);
+
+        let mut restarted = installation.command().spawn().unwrap();
+        let next = ready(&control).await;
+        assert_ne!(next.hello().instance_id, old);
+        assert_eq!(next.hello().machine.id, host.identity().machine.id);
+        for (path, address) in [(&a, &first), (&b, &second)] {
+            assert_claimed_by(&observer, path, standalone(&next));
+            assert!(matches!(
+                page(&next, address).await,
+                Err(ChannelError::Operation(RuntimeError::AddressDenied))
+            ));
+        }
+        assert_eq!(open(&next, &a).await.unwrap(), first);
+        assert_eq!(open(&next, &b).await.unwrap(), second);
+        assert_eq!(
+            page(&next, &first).await.unwrap()["body"],
+            "First copy body"
+        );
+        assert_eq!(
+            page(&next, &second).await.unwrap()["body"],
+            "Second copy body"
+        );
+        for path in [&a, &b] {
+            assert_claimed_by(&observer, path, standalone(&next));
+        }
+        assert_eq!(
+            fs::read(registry::file(installation.config())).unwrap(),
+            before
+        );
+        drop(next);
+        assert!(matches!(
+            control.stop(None).await.unwrap(),
+            Some(StopOutcome::Stopping)
+        ));
+        assert!(
+            timeout(Duration::from_secs(20), restarted.wait())
+                .await
+                .unwrap()
+                .unwrap()
+                .success()
+        );
+        assert!(control.join_only().await.unwrap().is_none());
+        assert!(!installation.config().join(".rt/service.json").exists());
+    })
+    .await
+    .expect("bounded real Windows server fixture");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn windows_server_rechecks_busy_registration_only_after_foreign_owner_exits() {
+    timeout(Duration::from_secs(110), async {
+        let installation = Installation::isolated();
+        let fixture = tempfile::tempdir().unwrap();
+        let busy = fixture.path().join("busy");
+        make_project(&busy, "Unavailable copy");
+        let host = RuntimeHost::open(installation.config()).unwrap();
+        let busy_address = register(&installation, &host, &busy, "busy");
+        let before = fs::read(registry::file(installation.config())).unwrap();
+        installation.seed_server_profile().await;
+        let observer = LocalOwner::embedded(&host).unwrap();
+        let control = LocalControl::new(installation.config(), "windows-fixture");
         let records = project_records(installation.config());
         let marker = fixture.path().join("foreign-ready");
         let mut foreign = Command::new(std::env::current_exe().unwrap())
@@ -497,54 +649,94 @@ async fn actual_windows_server_admits_exact_copies_and_recovers_only_after_owner
             .env("SVODE_TEST_FOREIGN_READY", &marker)
             .stdin(Stdio::null())
             .kill_on_drop(true)
-            .spawn().unwrap();
-        timeout(Duration::from_secs(20), async {
-            while !marker.is_file() {
+            .spawn()
+            .unwrap();
+        let competitor: OwnerIdentity = timeout(Duration::from_secs(20), async {
+            loop {
                 assert!(foreign.try_wait().unwrap().is_none());
+                if let Ok(bytes) = fs::read(&marker)
+                    && let Ok(identity) = serde_json::from_slice(&bytes)
+                {
+                    return identity;
+                }
                 sleep(Duration::from_millis(25)).await;
             }
-        }).await.unwrap();
-        assert!(matches!(open(&client, &busy).await, Err(ChannelError::Operation(RuntimeError::Operation { code, .. })) if code == "project_runtime_owned"));
+        })
+        .await
+        .unwrap();
+        assert_eq!(competitor.placement, Placement::Desktop);
+        assert_ne!(competitor.instance_id, observer.identity().instance_id);
         let new_records = project_records(installation.config());
         let evidence = new_records.difference(&records).collect::<Vec<_>>();
         assert_eq!(evidence.len(), 1);
-        // Only the test's own private owner record is invalidated. The native
-        // process still owns its mandatory lease, so admission must fail closed.
+        assert_eq!(
+            serde_json::from_slice::<OwnerIdentity>(&fs::read(evidence[0]).unwrap()).unwrap(),
+            competitor
+        );
+        assert_claimed_by(&observer, &busy, competitor);
+
+        let mut server = installation.command().spawn().unwrap();
+        let client = ready(&control).await;
+        assert_ne!(competitor.instance_id, client.hello().instance_id);
+        let assert_denied = async |exact_error: &str| {
+            assert!(matches!(
+                open(&client, &busy).await,
+                Err(ChannelError::Operation(RuntimeError::Operation { code, .. }))
+                    if code == "project_startup_unverified" || code == exact_error
+            ));
+            assert!(matches!(
+                page(&client, &busy_address).await,
+                Err(ChannelError::Operation(RuntimeError::AddressDenied))
+            ));
+            assert!(!busy.join(".svode/index.db").exists());
+            assert_eq!(
+                fs::read(registry::file(installation.config())).unwrap(),
+                before
+            );
+        };
+        assert_claimed_by(&observer, &busy, competitor);
+        assert_denied("project_runtime_owned").await;
+        assert!(foreign.try_wait().unwrap().is_none());
+
+        // Invalidate only the fixture's evidence, keeping the native lease live.
         fs::write(evidence[0], b"").unwrap();
-        assert!(matches!(open(&client, &busy).await, Err(ChannelError::Operation(RuntimeError::Operation { code, .. })) if code == "project_runtime_ownership_unavailable"));
-        assert!(!busy.join(".svode/index.db").exists());
-        assert_eq!(fs::read(registry::file(installation.config())).unwrap(), before);
+        assert!(matches!(
+            observer.project_owner(&busy),
+            Err(LocalError::UnknownOwner(_))
+        ));
+        assert!(matches!(
+            observer.claim_project(&busy),
+            Err(LocalError::UnknownOwner(_))
+        ));
+        assert_denied("project_runtime_ownership_unavailable").await;
+        assert!(foreign.try_wait().unwrap().is_none());
         foreign.kill().await.unwrap();
+        client
+            .call(
+                RequestAddress::Host,
+                svode_protocol::routing::names::LOCAL_RECHECK_OPERATION,
+                Map::new(),
+            )
+            .await
+            .unwrap();
+        assert_claimed_by(&observer, &busy, standalone(&client));
         assert_eq!(open(&client, &busy).await.unwrap(), busy_address);
-        assert_eq!(page(&client, &busy_address).await.unwrap()["body"], "Unavailable copy");
-        assert_eq!(fs::read(registry::file(installation.config())).unwrap(), before);
-
-        // The OS releases the physical leases after an actual process crash,
-        // not after a disconnected client or stale owner evidence.
-        drop(other_client);
-        assert!(observer.instance_alive(old).unwrap());
-        server.kill().await.unwrap();
-        assert!(!observer.instance_alive(old).unwrap());
-        assert!(observer.project_owner(&a).unwrap().is_none());
-        assert!(control.join_only().await.unwrap().is_none());
-        assert!(page(&client, &first).await.is_err());
-        drop(client);
-
-        let mut restarted = installation.command().spawn().unwrap();
-        let next = ready(&control).await;
-        assert_ne!(next.hello().instance_id, old);
-        assert_eq!(next.hello().machine.id, host.identity().machine.id);
-        assert!(matches!(page(&next, &first).await, Err(ChannelError::Operation(RuntimeError::AddressDenied))));
-        assert_eq!(open(&next, &a).await.unwrap(), first);
-        assert_eq!(open(&next, &b).await.unwrap(), second);
-        assert_eq!(page(&next, &first).await.unwrap()["body"], "First copy body");
-        assert_eq!(page(&next, &second).await.unwrap()["body"], "Second copy body");
-        drop(next);
-        assert!(matches!(control.stop(None).await.unwrap(), Some(StopOutcome::Stopping)));
-        assert!(timeout(Duration::from_secs(20), restarted.wait()).await.unwrap().unwrap().success());
-        assert!(control.join_only().await.unwrap().is_none());
-        assert!(!installation.config().join(".rt/service.json").exists());
-    }).await.expect("bounded real Windows server fixture");
+        assert_eq!(
+            page(&client, &busy_address).await.unwrap()["body"],
+            "Unavailable copy"
+        );
+        assert_eq!(
+            fs::read(registry::file(installation.config())).unwrap(),
+            before
+        );
+        assert!(matches!(
+            request_stop(&client, None).await.unwrap(),
+            StopOutcome::Stopping
+        ));
+        assert!(server.wait().await.unwrap().success());
+    })
+    .await
+    .expect("bounded Windows ownership conflict and recovery");
 }
 
 /// An independent client process, not a task in the parent test's runtime.
