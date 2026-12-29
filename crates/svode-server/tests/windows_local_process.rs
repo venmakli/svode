@@ -1,6 +1,9 @@
 //! Native Windows proof of the actual standalone placement, not a pipe mock.
 #![cfg(windows)]
 
+#[path = "fixtures/concurrent_folder.rs"]
+mod concurrent_folder;
+
 use std::collections::HashSet;
 use std::ffi::OsString;
 use std::fs;

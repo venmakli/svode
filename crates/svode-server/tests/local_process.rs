@@ -2,6 +2,8 @@
 
 #[path = "fixtures/acp.rs"]
 mod acp;
+#[path = "fixtures/concurrent_folder.rs"]
+mod concurrent_folder;
 #[path = "fixtures/observation.rs"]
 mod observation;
 
