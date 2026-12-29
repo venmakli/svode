@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { mergeLinkedCatalog, type LinkedCatalogGroup } from "./linked-catalog";
+import { mergeLinkedCatalog, unconfirmedLinkedRows, type LinkedCatalogGroup } from "./linked-catalog";
 import { listedSession, listResult } from "../model/testing/catalog";
 import {
   agentSessionNavigationKey,
@@ -229,4 +229,50 @@ test("passive and automatic force reads never activate an unopened linked local 
   await mergeLinkedCatalog(own,group,true,true,()=>true,read,undefined,true);
   await mergeLinkedCatalog(own,group,false,true,()=>true,read,undefined,true);
   expect(requests).toEqual([[false,true,false],[true,true,false],[false,true,true]]);
+});
+
+test("Home keeps a previous role's unverified linked row without restoring its lease or crossing an admission", async () => {
+  const saved = await mergeLinkedCatalog(
+    own,
+    group,
+    true,
+    false,
+    () => true,
+    async () => ({ available: true, list: other, lease: "old" }),
+  );
+  const first = await mergeLinkedCatalog(
+    own,
+    group,
+    false,
+    false,
+    () => true,
+    async () => ({ available: false }),
+  );
+  const restored = unconfirmedLinkedRows(first, saved.sessions);
+  expect(restored.map((row) => row.id)).toEqual([bRow.id]);
+  expect(restored[0]!.sourceUnavailable).toBe(true);
+  expect(restored[0]!.linked?.lease).toBeUndefined();
+  for (const evidence of [
+    { error: "addressDenied" as const },
+    { confirmedSources: [report.source] },
+  ]) {
+    const result = await mergeLinkedCatalog(
+      own,
+      group,
+      false,
+      false,
+      () => true,
+      async () => ({ available: false, ...evidence }),
+    );
+    expect(unconfirmedLinkedRows(result, saved.sessions)).toEqual([]);
+  }
+  const changed = await mergeLinkedCatalog(
+    own,
+    { ...group, admissions: [] },
+    false,
+    false,
+    () => true,
+    async () => ({ available: false }),
+  );
+  expect(unconfirmedLinkedRows(changed, saved.sessions)).toEqual([]);
 });

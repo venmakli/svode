@@ -3,6 +3,7 @@ import {
   useAgentSessionsReadProject,
   useListedAgentSessions,
   type AgentSession,
+  type SavedProjectSessions,
 } from "@/features/agent-sessions";
 import {
   nowOrderOf,
@@ -10,6 +11,7 @@ import {
   useNavigationState,
   useNowOrder,
 } from "@/features/navigation";
+import { useActiveHomeProject } from "@/features/home";
 import { useMainAreaObject, type MainAreaObject } from "./main-area-object";
 import {
   composeNow,
@@ -31,8 +33,8 @@ export function useNowRows(
   sessionsRead: boolean,
   displayPath?: string,
 ): NowRow[] {
-  const projectPath = useNavigationState((state) =>
-    state.loaded ? state.projectPath : (displayPath ?? null),
+  const projectPath = useNavigationState(
+    (state) => displayPath ?? (state.loaded ? state.projectPath : null),
   );
   const shown = projectPath ? nowOrderOf(projectPath) : [];
   const rows = composeNow({ ...input, shown });
@@ -47,7 +49,10 @@ export function useNowRows(
 const NO_SESSIONS: readonly AgentSession[] = [];
 
 /** Now of the active project with its main area object. */
-export function useActiveProjectNow(): {
+export function useActiveProjectNow(
+  display?: SavedProjectSessions,
+  displayPath?: string,
+): {
   rows: NowRow[];
   mainObject: MainAreaObject | null;
 } {
@@ -69,8 +74,18 @@ export function useActiveProjectNow(): {
         : null
       : describedArtifact;
   const rows = useNowRows(
-    { pinned, kept, activeSessions, sessions, mainObject, described },
-    readProject !== null && readProject === projectPath,
+    {
+      pinned,
+      kept,
+      activeSessions: display?.active ?? activeSessions,
+      sessions: display?.sessions ?? (display ? NO_SESSIONS : sessions),
+      mainObject,
+      described,
+    },
+    display
+      ? display.current
+      : readProject !== null && readProject === projectPath,
+    displayPath,
   );
   return { rows, mainObject };
 }
@@ -80,7 +95,8 @@ export function useActiveProjectNow(): {
  * Home with the project collapsed, so a row that leaves and comes back
  * meanwhile comes last. Mount once in app composition.
  */
-export function NowOrderTracker() {
-  useActiveProjectNow();
+export function NowOrderTracker({ scope }: { scope?: string }) {
+  const { sessions, path, loaded } = useActiveHomeProject(scope, true);
+  useActiveProjectNow(sessions, !loaded && path ? path : undefined);
   return null;
 }

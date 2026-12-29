@@ -51,6 +51,7 @@ const navigationStore = createNavigationStore(navigationApi);
 function useNavigationProject(
   store: NavigationStore,
   projectPath: string | null,
+  scope?: string,
 ) {
   useLayoutEffect(() => {
     if (!projectPath) return;
@@ -70,13 +71,13 @@ function useNavigationProject(
           console.warn("Failed to follow navigation changes:", error);
       },
     );
-    store.getState().setProject(projectPath, ready);
+    store.getState().setProject(projectPath, ready, scope);
     return () => {
       disposed = true;
       unlisten?.();
       store.getState().setProject(null);
     };
-  }, [store, projectPath]);
+  }, [store, projectPath, scope]);
 }
 
 /**
@@ -88,8 +89,9 @@ function useNavigationProject(
 export function useNavigationStateLifecycle(
   projectPath: string | null,
   spacesKey: string,
+  scope?: string,
 ) {
-  useNavigationProject(navigationStore, projectPath);
+  useNavigationProject(navigationStore, projectPath, scope);
 
   useEffect(() => {
     if (projectPath) void navigationStore.getState().refresh();
@@ -154,7 +156,7 @@ export function useNavigationState<T>(
   const fallback = binding?.fallback;
   return useStore(binding?.store ?? navigationStore, (state) =>
     selector(
-      fallback && !state.loaded
+      fallback && (!binding.store || !state.loaded)
         ? { ...state, pinned: fallback.pinned, kept: fallback.kept }
         : state,
     ),

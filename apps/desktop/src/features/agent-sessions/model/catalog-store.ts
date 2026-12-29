@@ -1,4 +1,5 @@
 import { createStore, type StoreApi } from "zustand/vanilla";
+import { savedProjectAccessDenied } from "@/platform/runtime/saved-project-error";
 import {
   RuntimeCreationNeedsCheck,
   RuntimeOutcomeUnknownError,
@@ -124,6 +125,7 @@ export interface AgentSessionCatalogState {
   loading: boolean;
   refreshing: boolean;
   error: string | null;
+  accessDenied?: boolean;
   /** Completion time of the last successful full list, in epoch ms. */
   listedAt: number | null;
   /** New-session terminals the read-model does not list as a session runtime yet. */
@@ -194,6 +196,7 @@ function emptyCatalogData(projectPath: string | null): CatalogData {
     loading: false,
     refreshing: false,
     error: null,
+    accessDenied: false,
     listedAt: null,
     pendingTerminals: [],
     pendingHandoffs: {},
@@ -580,10 +583,14 @@ export function createAgentSessionCatalogStore(
             result,
             unlistedTerminalPtyIds: unlisted,
             listedAt: now(),
+            accessDenied: false,
           });
         } catch (error) {
           if (!isCurrentProject(token, projectPath)) return;
-          update({ error: api.errorMessage(error) });
+          update({
+            error: api.errorMessage(error),
+            accessDenied: get().accessDenied || savedProjectAccessDenied(error),
+          });
         } finally {
           if (isCurrentProject(token, projectPath)) {
             update({ loading: false, refreshing: false });

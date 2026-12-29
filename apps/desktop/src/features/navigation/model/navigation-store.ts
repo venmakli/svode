@@ -42,6 +42,8 @@ export interface NavigationStateApi {
 
 export interface NavigationStoreState {
   projectPath: string | null;
+  scope?: string;
+  denied?: boolean;
   /** Pinned objects in pin order, as their sources were last read. */
   pinned: NavigationResolvedItem[];
   /** Objects kept in Now in keep order; never also pinned. */
@@ -57,6 +59,7 @@ export interface NavigationStoreState {
   setProject: (
     projectPath: string | null,
     interestReady?: Promise<void>,
+    scope?: string,
   ) => void;
   /** Reads the state again; Desktop resolves the targets against their sources. */
   refresh: () => Promise<void>;
@@ -85,9 +88,9 @@ export interface NavigationStoreState {
 
 export type NavigationStore = StoreApi<NavigationStoreState>;
 
-// Only unsettled saved-copy commands survive a row unmount. A remount
+// Only unsettled commands survive a role change or row unmount. A remount
 // reconciles with the owner once those commands settle, without replay.
-const savedWrites = new Map<string, Map<string, Promise<void>>>();
+const pendingWrites = new Map<string, Map<string, Promise<void>>>();
 
 const EMPTY_SET: ReadonlySet<string> = new Set();
 
@@ -116,20 +119,21 @@ export function createNavigationStore(
     ) {
       const projectPath = get().projectPath;
       if (!projectPath) return;
-      const pending = saved ? savedWrites.get(saved.scope) : undefined;
+      const scope = get().scope;
+      const pending = scope ? pendingWrites.get(scope) : undefined;
       if (pending && keyIds.some((id) => pending.has(id))) return;
       const token = generation;
       const request = ++requested;
       let finish: (() => void) | undefined;
       const gate =
-        saved && keyIds.length
+        scope && keyIds.length
           ? new Promise<void>((resolve) => {
               finish = resolve;
             })
           : null;
-      if (saved && gate) {
+      if (scope && gate) {
         const writes = pending ?? new Map<string, Promise<void>>();
-        savedWrites.set(saved.scope, writes);
+        pendingWrites.set(scope, writes);
         for (const key of keyIds) writes.set(key, gate);
       }
       setPending(keyIds, true);
@@ -144,20 +148,25 @@ export function createNavigationStore(
             pinned: state.pinned,
             kept: state.kept,
             loaded: true,
+            denied: false,
+            failed: false,
             revision: get().revision + 1,
           });
         }
       } catch (error) {
-        if (saved && current(token, projectPath)) {
-          if (savedProjectAccessDenied(error)) saved.denied();
-          else if (gate) void get().refresh();
+        if (scope && current(token, projectPath) && request > applied) {
+          if (savedProjectAccessDenied(error)) {
+            applied = request;
+            set({ denied: true, loaded: false, pinned: [], kept: [] });
+            saved?.denied();
+          } else if (gate) void get().refresh();
         }
         throw error;
       } finally {
-        if (saved && gate) {
-          const writes = savedWrites.get(saved.scope);
+        if (scope && gate) {
+          const writes = pendingWrites.get(scope);
           for (const id of keyIds) writes?.delete(id);
-          if (!writes?.size) savedWrites.delete(saved.scope);
+          if (!writes?.size) pendingWrites.delete(scope);
           finish?.();
         }
         if (current(token, projectPath)) setPending(keyIds, false);
@@ -197,13 +206,15 @@ export function createNavigationStore(
       revision: 0,
       pendingKeyIds: EMPTY_SET,
 
-      setProject: (projectPath, ready) => {
-        if (projectPath === get().projectPath) return;
+      setProject: (projectPath, ready, scope = saved?.scope) => {
+        if (projectPath === get().projectPath && scope === get().scope) return;
         generation += 1;
         applied = requested;
         interestReady = ready;
         set({
           projectPath,
+          scope,
+          denied: false,
           pinned: [],
           kept: [],
           loaded: false,
@@ -211,7 +222,7 @@ export function createNavigationStore(
           pendingKeyIds: EMPTY_SET,
         });
         if (!projectPath) return;
-        const pending = saved && savedWrites.get(saved.scope);
+        const pending = scope && pendingWrites.get(scope);
         if (pending) {
           const token = generation;
           for (const [id, done] of pending) {

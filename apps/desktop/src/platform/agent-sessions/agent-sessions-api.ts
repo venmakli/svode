@@ -54,6 +54,8 @@ export interface AgentSessionOwner {
 }
 
 export interface LinkedSessionSourceView {
+  /** No server snapshot. Only agents outside this proof can retain displayed rows. */
+  confirmedWithoutSnapshot?: AgentSessionSource[];
   address: ProjectAddress;
   groupId?: string;
   originAdmission?: string;

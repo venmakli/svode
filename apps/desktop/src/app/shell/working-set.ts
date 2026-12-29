@@ -280,9 +280,15 @@ export function useWorkingSetActions() {
 
   /** The close button of a Now item; an open item also closes its display. */
   const closeItem = useCallback(
-    async (key: NavigationKey) => {
+    async (key: NavigationKey, displayedKept = false) => {
+      const scope = getNavigationState().scope;
       if (isMainObject(key) && !(await closeDisplay())) return;
-      if (getNavigationState().kept.some((item) => sameId(item.key, key))) {
+      const state = getNavigationState();
+      if (
+        scope === state.scope &&
+        ((!state.loaded && displayedKept) ||
+          state.kept.some((item) => sameId(item.key, key)))
+      ) {
         await getNavigationState().unkeep([key]).catch(reportFailure);
       }
     },
@@ -297,6 +303,7 @@ export function useWorkingSetActions() {
    */
   const closeActiveSession = useCallback(
     async (row: NowActiveRow) => {
+      const scope = getNavigationState().scope;
       if (
         isMainObject(agentSessionNavigationKey(row.session)) &&
         !(await closeDisplay())
@@ -304,7 +311,7 @@ export function useWorkingSetActions() {
         return;
       }
       const state = getNavigationState();
-      if (!state.projectPath) return;
+      if (!state.projectPath || scope !== state.scope) return;
       hideNowRow(state.projectPath, nowOrderRow(row));
       if (row.kept) await state.unkeep([row.kept.key]).catch(reportFailure);
     },

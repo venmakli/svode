@@ -10,11 +10,13 @@ import type { ProjectCopiesCatalog } from "@/platform/project-copies/copies-api"
 import { useSpace, type SpaceInfo } from "@/features/space";
 import {
   mergeLinkedCatalog,
+  unconfirmedLinkedRows,
   linkedCatalogSignature,
   readOwnLinkedSnapshot,
 } from "../api/linked-catalog";
 import { listSavedAgentSessions } from "../api";
 import { activeAgentSessions, type AgentSession } from "../model";
+import { useAgentSessionCatalog } from "./use-agent-session-catalog";
 
 export interface SavedProjectSessions {
   /** The listed sessions; null until the first read answers. */
@@ -23,6 +25,7 @@ export interface SavedProjectSessions {
   active: AgentSession[];
   /** The last read failed; the previous list stays shown. */
   failed: boolean;
+  denied?: boolean;
   /** Ready to update Now ordering and settle ended sessions. */
   current: boolean;
   /** Reads the list again. */
@@ -208,5 +211,54 @@ export function useSavedProjectSessions(
     failed,
     refresh,
     current: currentSnapshot?.current ?? false,
+  };
+}
+
+/** Read only the current window's projection. A prior list never enters the
+ * catalog and cannot confirm that a session ended or disappeared. */
+export function useActiveProjectSessions(
+  projectPath: string | null,
+  previous?: AgentSession[],
+): SavedProjectSessions {
+  const result = useAgentSessionCatalog((state) =>
+    state.projectPath === projectPath ? state.result : null,
+  );
+  const denied = useAgentSessionCatalog(
+    (state) => state.projectPath === projectPath && !!state.accessDenied,
+  );
+  const error = useAgentSessionCatalog(
+    (state) => state.projectPath === projectPath && !!state.error,
+  );
+  const sessions = useAgentSessionCatalog((state) =>
+    state.projectPath === projectPath ? state.sessions : null,
+  );
+  const load = useAgentSessionCatalog((state) => state.load);
+  const rows = useMemo(() => {
+    if (result && sessions) {
+      if (result.status === "ok" && result.cache.mode !== "stale-snapshot")
+        return sessions;
+      const live = { ...result, sessions };
+      const rows = savedRows(live, previous);
+      if (previous) rows.push(...unconfirmedLinkedRows(live, previous));
+      return rows;
+    }
+    if (!previous) return null;
+    // Linked capabilities belong to the live catalog, never a previous role.
+    return previous.map((row) =>
+      row.linked || error ? { ...row, sourceUnavailable: true } : row,
+    );
+  }, [result, sessions, previous, error]);
+  return {
+    denied,
+    sessions: denied ? null : rows,
+    active: !denied && rows ? activeAgentSessions(rows) : [],
+    failed: error || result?.status === "partial",
+    current:
+      !!result &&
+      !denied &&
+      !error &&
+      result.status === "ok" &&
+      result.cache.mode !== "stale-snapshot",
+    refresh: () => void load(),
   };
 }

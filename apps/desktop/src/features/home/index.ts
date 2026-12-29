@@ -16,6 +16,7 @@ export { useRootProjectWorkflow } from "./hooks/use-root-project-workflow";
 export { useRootProjectNavigation } from "./hooks/use-root-project-navigation";
 export {
   homeProjectSnapshot,
+  useActiveHomeProject,
   rememberHomeProject,
   useHomeProjectScopes,
   type HomeProjectSnapshot,

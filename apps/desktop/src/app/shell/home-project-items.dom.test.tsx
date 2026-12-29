@@ -98,6 +98,7 @@ if (process.env.SVODE_HOME_PROJECT_ITEMS_DOM !== "1") {
   let navigationHeld = Promise.resolve();
   let partial = false;
   let denied = false;
+  let sessionsDenied = false;
   let spacesError: unknown;
   let guardHeld = Promise.resolve();
   let unkeepHeld = Promise.resolve();
@@ -180,7 +181,9 @@ if (process.env.SVODE_HOME_PROJECT_ITEMS_DOM !== "1") {
           data[path].pinned = [...data[path].pinned, item];
           return stateOf(path);
         }
+        case "agent_sessions_list":
         case "agent_sessions_list_saved":
+          if (sessionsDenied) throw { class: "address_denied" };
           if (failReads || failSessions) throw new Error("unreadable");
           await sessionsHeld;
           return {
@@ -295,6 +298,11 @@ if (process.env.SVODE_HOME_PROJECT_ITEMS_DOM !== "1") {
 
   const { SidebarProvider } = await import("@/components/ui/sidebar");
   const { TooltipProvider } = await import("@/components/ui/tooltip");
+  let temporary: string | undefined;
+  mock.module("./main-area-object", () => ({
+    useMainAreaObject: () =>
+      temporary ? { kind: "item", item: page(temporary), shown: true } : null,
+  }));
   const { HomeProjectItems } = await import("./home-project-items");
   const m = await import("@/paraglide/messages.js");
   const root = createRoot(document.getElementById("app")!);
@@ -845,5 +853,212 @@ if (process.env.SVODE_HOME_PROJECT_ITEMS_DOM !== "1") {
     expect(
       commands.filter(([command]) => command !== "linked_project_copies"),
     ).toEqual([]);
+  });
+
+  const { useNavigationStateLifecycle } = await import("@/features/navigation");
+  const { useAgentSessionCatalogLifecycle } =
+    await import("@/features/agent-sessions");
+  const { NowOrderTracker } = await import("./now-rows");
+
+  function Home({ visible }: { visible: boolean }) {
+    const scopes = useHomeProjectScopes();
+    const scope = scopes.get(spaceState.activeRootId!);
+    useNavigationStateLifecycle(spaceState.activeRootPath, "", scope);
+    useAgentSessionCatalogLifecycle(spaceState.activeRootPath);
+    return (
+      <>
+        <NowOrderTracker scope={scope} />
+        {visible &&
+          spaceState.rootSpaces.map((project) => (
+            <ul key={project.id}>
+              <HomeProjectItems
+                project={project}
+                availability="available"
+                scope={scopes.get(project.id)}
+                onActivateContent={() => {}}
+                onBeforeNavigation={async () => {
+                  await guardHeld;
+                  return allow;
+                }}
+              />
+            </ul>
+          ))}
+      </>
+    );
+  }
+
+  async function visit(id: string, visible = true) {
+    spaceState.activeRootId = id;
+    spaceState.activeRootPath = project(id).path;
+    await act(async () =>
+      root.render(
+        <TooltipProvider delayDuration={0}>
+          <SidebarProvider>
+            <Home visible={visible} />
+          </SidebarProvider>
+        </TooltipProvider>,
+      ),
+    );
+    await act(settle);
+  }
+
+  async function startHome() {
+    await act(async () => root.render(null));
+    spaceState.rootSpaces = ["a", "b", "c"].map((id) => project(id));
+    reset({
+      "/projects/a": {
+        pinned: [page("A.md")],
+        kept: [],
+        sessions: [running("codex:a", "A chat")],
+      },
+      "/projects/b": {
+        pinned: [page("B.md"), page("B2.md")],
+        kept: [page("B3.md")],
+        sessions: [running("codex:b", "B chat")],
+      },
+      "/projects/c": { pinned: [], kept: [], sessions: [] },
+    });
+    await visit("a");
+  }
+
+  test("switching roles inside Home and through a Space keeps pins, Now and an empty neighbour through both reply orders", async () => {
+    await startHome();
+    const pin = m.navigation_pinned_item();
+    const before = [
+      "A.md" + pin,
+      "A chat" + m.sessions_status_running(),
+      "B.md" + pin,
+      "B2.md" + pin,
+      "B3.md",
+      "B chat" + m.sessions_status_running(),
+    ];
+    expect(rows()).toEqual(before);
+    for (const space of [false, true]) {
+      for (const next of ["b", "a"]) {
+        const nav = Promise.withResolvers<void>();
+        const list = Promise.withResolvers<void>();
+        navigationHeld = nav.promise;
+        sessionsHeld = list.promise;
+        if (space) await visit(next, false);
+        await visit(next);
+        const check = () => {
+          expect(rows()).toEqual(before);
+          expect(document.querySelector("[data-slot=skeleton]")).toBeNull();
+          expect(text()).toContain(m.home_project_items_empty());
+        };
+        check();
+        const node = row("B.md");
+        expect(
+          document.querySelector(
+            '[aria-label="' + m.navigation_unpin_item({ title: "B.md" }) + '"]',
+          ),
+        ).not.toBeNull();
+        await act(async () => (next === "b" ? list : nav).resolve());
+        check();
+        await act(async () => (next === "b" ? nav : list).resolve());
+        await act(settle);
+        check();
+        expect(row("B.md")).toBe(node);
+      }
+    }
+    expect(
+      commands.filter(([name]) =>
+        ["navigation_keep", "navigation_pin", "navigation_unkeep"].includes(
+          name,
+        ),
+      ),
+    ).toEqual([]);
+  });
+
+  test("Space updates win on return, and a temporary row belongs only to the current display", async () => {
+    await startHome();
+    temporary = "Temporary.md";
+    await visit("a");
+    expect(row("Temporary.md")).toBeDefined();
+    temporary = undefined;
+    await visit("b", false);
+    data["/projects/b"].kept = [page("changed.md")];
+    await act(async () => window.dispatchEvent(new window.Event("focus")));
+    await act(settle);
+    const nav = Promise.withResolvers<void>();
+    navigationHeld = nav.promise;
+    await visit("a");
+    expect(rows()).toContain("changed.md");
+    expect(rows()).not.toContain("B3.md");
+    expect(row("Temporary.md")).toBeUndefined();
+    await act(async () => nav.resolve());
+  });
+
+  test("closing a displayed kept row targets the newly active owner before either read and cannot be undone by an old response", async () => {
+    await startHome();
+    const nav = Promise.withResolvers<void>();
+    navigationHeld = sessionsHeld = nav.promise;
+    await visit("b");
+    await act(async () =>
+      document
+        .querySelector<HTMLButtonElement>(
+          '[aria-label="' + m.navigation_close_item({ title: "B3.md" }) + '"]',
+        )!
+        .click(),
+    );
+    expect(rows()).not.toContain("B3.md");
+    await act(async () => nav.resolve());
+    expect(rows()).not.toContain("B3.md");
+    expect(
+      commands
+        .filter(([name]) => name === "navigation_unkeep")
+        .map(([, args]) => args.projectPath),
+    ).toEqual(["/projects/b"]);
+    await act(async () => root.render(null));
+  });
+
+  test("a pending close of an inactive row is still pending after activation", async () => {
+    await startHome();
+    const write = Promise.withResolvers<void>();
+    unkeepHeld = write.promise;
+    const close = () =>
+      document
+        .querySelector<HTMLButtonElement>(
+          '[aria-label="' + m.navigation_close_item({ title: "B3.md" }) + '"]',
+        )!
+        .click();
+    await act(async () => close());
+    await visit("b");
+    await act(async () => close());
+    expect(
+      commands.filter(([name]) => name === "navigation_unkeep"),
+    ).toHaveLength(1);
+    await act(async () => write.resolve());
+    await act(settle);
+    expect(row("B3.md")).toBeUndefined();
+  });
+
+  test("a guard from an old active role cannot open a row after leaving and returning", async () => {
+    await startHome();
+    const guard = Promise.withResolvers<void>();
+    guardHeld = guard.promise;
+    await act(async () => row("A.md").click());
+    await visit("b");
+    await visit("a");
+    await act(async () => guard.resolve());
+    expect(calls.opened).toEqual([]);
+  });
+
+  test("an active access refusal evicts old Home data until a successful retry", async () => {
+    await startHome();
+    sessionsDenied = true;
+    await visit("b");
+    expect(row("B.md")).toBeUndefined();
+    expect(text()).toContain(m.app_retry());
+    sessionsDenied = false;
+    const retry = [
+      ...document.querySelectorAll("ul:nth-of-type(2) button"),
+    ].find(
+      (button) => button.textContent === m.app_retry(),
+    ) as HTMLButtonElement;
+    await act(async () => retry.click());
+    await act(settle);
+    expect(row("B.md")).toBeDefined();
+    await act(async () => root.render(null));
   });
 }

@@ -100,6 +100,7 @@ type SidebarProviderStyle = CSSProperties & {
 };
 
 interface ShellLayoutContentProps {
+  projectScopes: ReadonlyMap<string, string>;
   sidebarProviderRef: RefObject<HTMLDivElement | null>;
   identityName: string | null;
   identityEmail: string | null;
@@ -156,7 +157,12 @@ function MainLayoutRuntime({ view }: { view: ShellView }) {
       ]),
     [activeRootIcon, activeRootName, spaces],
   );
-  useNavigationStateLifecycle(activeRootPath, navigationSpacesKey);
+  const projectScopes = useHomeProjectScopes();
+  useNavigationStateLifecycle(
+    activeRootPath,
+    navigationSpacesKey,
+    activeRootId ? projectScopes.get(activeRootId) : undefined,
+  );
   const identity = useGlobalIdentity();
   const identityName = identity?.name ?? null;
   const identityEmail = identity?.email ?? null;
@@ -231,6 +237,7 @@ function MainLayoutRuntime({ view }: { view: ShellView }) {
       <ChatAttachmentPeekProvider>
         <ChatChangesWindowProvider>
           <ShellLayoutContent
+            projectScopes={projectScopes}
             sidebarProviderRef={sidebarProviderRef}
             identityName={identityName}
             identityEmail={identityEmail}
@@ -264,6 +271,7 @@ function MainLayoutRuntime({ view }: { view: ShellView }) {
 }
 
 function ShellLayoutContent({
+  projectScopes,
   sidebarProviderRef,
   identityName,
   identityEmail,
@@ -291,7 +299,8 @@ function ShellLayoutContent({
     />
   );
 
-  const projectScopes = useHomeProjectScopes();
+  const activeId = useSpace((state) => state.activeRootId);
+  const scope = activeId ? projectScopes.get(activeId) : undefined;
   const sidebar =
     view === "home" ? (
       <HomeSidebar
@@ -340,7 +349,7 @@ function ShellLayoutContent({
     return (
       <>
         <ShellChrome />
-        <NowOrderTracker />
+        <NowOrderTracker scope={scope} />
         <NavigationItemSources />
         {sidebar}
         <ShellMainInset
@@ -354,7 +363,7 @@ function ShellLayoutContent({
   return (
     <>
       <ShellChrome />
-      <NowOrderTracker />
+      <NowOrderTracker scope={scope} />
       <NavigationItemSources />
       <DesktopResizableShell
         sidebarProviderRef={sidebarProviderRef}

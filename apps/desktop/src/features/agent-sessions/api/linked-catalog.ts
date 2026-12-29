@@ -179,6 +179,31 @@ function rows(
   ];
 }
 
+/** The first active read after a role switch does not own the previous
+ * passive list. Apply the same exact-source rules to its presentation only. */
+export function unconfirmedLinkedRows(
+  result: AgentSessionsListResult,
+  previous: AgentSession[],
+): AgentSession[] {
+  return (result.linkedSources ?? []).flatMap((source) => {
+    const confirmedSources = source.confirmedWithoutSnapshot;
+    if (!confirmedSources) return [];
+    const listed = new Set(
+      result.sessions
+        .filter(
+          (row) =>
+            row.linked &&
+            sourceAddressKey(row.linked.address) ===
+              sourceAddressKey(source.address),
+        )
+        .flatMap((row) => [row.id, ...(row.aliasIds ?? [])]),
+    );
+    return rows({ available: false, confirmedSources }, source, {
+      sessions: previous,
+    }).filter((row) => !listed.has(row.id));
+  });
+}
+
 /** There is still one catalogue owner. This composition annotates the
  * source of each row and preserves the individual read proofs it consumed. */
 export async function mergeLinkedCatalog(
@@ -223,6 +248,10 @@ export async function mergeLinkedCatalog(
       }
       const source: LinkedSessionSourceView = {
         address: choice.address,
+        confirmedWithoutSnapshot:
+          !read.snapshot && read.error !== "addressDenied"
+            ? (read.confirmedSources ?? [])
+            : undefined,
         groupId: group.groupId,
         originAdmission: group.admissions?.find(
           (a) => sourceAddressKey(a.address) === sourceAddressKey(group.origin),

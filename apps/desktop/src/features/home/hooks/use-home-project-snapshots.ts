@@ -2,10 +2,14 @@ import { useLayoutEffect, useMemo } from "react";
 import {
   agentSessionForNavigationKey,
   isActiveAgentSession,
+  useActiveProjectSessions,
   savedProjectSessionsSignature,
   type AgentSession,
 } from "@/features/agent-sessions";
-import type { NavigationResolvedItem } from "@/features/navigation";
+import {
+  useNavigationState,
+  type NavigationResolvedItem,
+} from "@/features/navigation";
 import { copyAddress, useProjectCopies } from "@/features/project-copies";
 import { useSpace, type SpaceInfo } from "@/features/space";
 import { homeProjectAvailability } from "../model/home-projects";
@@ -74,4 +78,47 @@ export function useHomeProjectScopes() {
       if (!valid.has(key)) snapshots.delete(key);
   }, [scopes]);
   return scopes;
+}
+
+/** Observe the active project even when the Space sidebar replaces Home.
+ * Only committed rows go into the window snapshot, never the temporary item. */
+export function useActiveHomeProject(scope?: string, track = false) {
+  const path = useSpace((state) => state.activeRootPath);
+  const spaces = useSpace((state) => state.spaces);
+  const navigation = useNavigationState((state) => state);
+  const bound =
+    !!path && navigation.projectPath === path && navigation.scope === scope;
+  const previous = scope ? homeProjectSnapshot(scope) : undefined;
+  const sessions = useActiveProjectSessions(
+    bound ? path : null,
+    previous?.sessions,
+  );
+  const denied = bound && (navigation.denied || sessions.denied);
+  const loaded = bound && navigation.loaded;
+  const display = denied ? undefined : loaded ? navigation : previous;
+  const listed = sessions.sessions;
+  useLayoutEffect(() => {
+    if (!track || !scope || !bound) return;
+    if (denied) rememberHomeProject(scope, null);
+    else if (display && listed) {
+      rememberHomeProject(scope, {
+        pinned: display.pinned,
+        kept: display.kept,
+        sessions: listed,
+        spaces: spaces.map(({ id, path, name }) => ({ id, path, name })),
+      });
+    }
+  }, [track, scope, bound, denied, display, listed, spaces]);
+  return {
+    path,
+    display,
+    loaded,
+    sessions,
+    failed: (bound && navigation.failed) || sessions.failed || !!denied,
+    retry: () => {
+      if (!bound) return;
+      void navigation.refresh();
+      sessions.refresh();
+    },
+  };
 }

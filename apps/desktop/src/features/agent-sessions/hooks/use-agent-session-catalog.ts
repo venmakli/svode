@@ -16,6 +16,7 @@ import {
   getActiveCopySession,
   subscribeActiveCopySession,
 } from "@/platform/runtime/copy-address";
+import { savedProjectAccessDenied } from "@/platform/runtime/saved-project-error";
 import { releaseLinkedSession } from "@/platform/runtime/client";
 import {
   linkedCatalogSignature,
@@ -77,7 +78,10 @@ async function readCatalog(
     : listAgentSessions(projectPath, terminalAttempt);
   if (!owner || owner.projectPath !== projectPath) return base;
   return mergeLinkedCatalog(
-    base.catch(() => readOwnLinkedSnapshot(owner.group, projectPath)),
+    base.catch((error: unknown) => {
+      if (savedProjectAccessDenied(error)) throw error;
+      return readOwnLinkedSnapshot(owner.group, projectPath);
+    }),
     owner.group,
     false,
     force,

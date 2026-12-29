@@ -10,6 +10,7 @@ export {
   useResolvedAgentSession,
   savedProjectSessionsSignature,
   useSavedProjectSessions,
+  useActiveProjectSessions,
   useNewSessionTarget,
   useOpenNewSession,
   type AgentSessionSpace,

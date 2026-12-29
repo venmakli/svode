@@ -1,4 +1,10 @@
-import { useCallback, useLayoutEffect, useState, type ReactNode } from "react";
+import {
+  useCallback,
+  useLayoutEffect,
+  useRef,
+  useState,
+  type ReactNode,
+} from "react";
 import { Button } from "@/components/ui/button";
 import { SidebarMenuItem } from "@/components/ui/sidebar";
 import { Skeleton } from "@/components/ui/skeleton";
@@ -12,6 +18,7 @@ import {
 } from "@/features/agent-sessions";
 import {
   homeProjectUnavailableReason,
+  useActiveHomeProject,
   rememberHomeProject,
   type HomeProjectAvailability,
 } from "@/features/home";
@@ -23,7 +30,7 @@ import {
   type NavigationKey,
   type NavigationResolvedItem,
 } from "@/features/navigation";
-import { useSpace, type SpaceInfo } from "@/features/space";
+import { getSpaceSnapshot, useSpace, type SpaceInfo } from "@/features/space";
 import { cn } from "@/shared/lib/utils";
 import * as m from "@/paraglide/messages.js";
 import { useOpenSessionInMainArea } from "./agent-session-peek-host";
@@ -76,6 +83,8 @@ export function HomeProjectItems({
   if (project.id === activeRootId) {
     return (
       <ActiveProjectItems
+        key={scope ?? project.id}
+        scope={scope}
         onActivateContent={onActivateContent}
         onBeforeNavigation={onBeforeNavigation}
       />
@@ -98,39 +107,110 @@ export function HomeProjectItems({
 }
 
 function ActiveProjectItems({
+  scope,
   onActivateContent,
   onBeforeNavigation,
-}: {
-  onActivateContent: () => void;
-  onBeforeNavigation: () => Promise<boolean>;
+}: Pick<
+  HomeProjectItemsProps,
+  "scope" | "onActivateContent" | "onBeforeNavigation"
+>) {
+  const active = useActiveHomeProject(scope);
+  if (!active.display)
+    return active.failed ? (
+      <RetryRow onRetry={active.retry} />
+    ) : (
+      <LoadingRows />
+    );
+  return (
+    <NavigationStoreProvider
+      fallback={active.loaded ? undefined : active.display}
+    >
+      <ActiveProjectRows
+        active={active}
+        onActivateContent={onActivateContent}
+        onBeforeNavigation={onBeforeNavigation}
+      />
+      {active.failed && <RetryRow onRetry={active.retry} />}
+    </NavigationStoreProvider>
+  );
+}
+
+function ActiveProjectRows({
+  active: { sessions, path, loaded },
+  onActivateContent,
+  onBeforeNavigation,
+}: Pick<HomeProjectItemsProps, "onActivateContent" | "onBeforeNavigation"> & {
+  active: ReturnType<typeof useActiveHomeProject>;
 }) {
-  const loaded = useNavigationState((state) => state.loaded);
   const pinned = useNavigationState((state) => state.pinned);
-  const { rows, mainObject } = useActiveProjectNow();
+  const kept = useNavigationState((state) => state.kept);
+  const { rows, mainObject } = useActiveProjectNow(
+    sessions,
+    !loaded && path ? path : undefined,
+  );
   const mainTarget = useShellStore((state) =>
     state.mainSurface === "session" ? state.mainSessionTarget : null,
   );
+  const rootId = useSpace((state) => state.activeRootId);
+  const spaces = useSpace((state) => state.spaces);
+  const rootName = useSpace((state) => state.activeRootName);
+  const currentRole = useRef(true);
+  useLayoutEffect(() => {
+    currentRole.current = true;
+    return () => {
+      currentRole.current = false;
+    };
+  }, []);
+  const guarded = async () => {
+    if (!(await onBeforeNavigation()) || !currentRole.current) return false;
+    const current = getSpaceSnapshot();
+    return current.activeRootId === rootId && current.activeRootPath === path;
+  };
   const openArtifact = useOpenNavigationArtifact({
     onActivateContent,
-    onBeforeNavigation,
+    onBeforeNavigation: guarded,
   });
   const openSession = useOpenSessionInMainArea();
   const { closeItem, closeActiveSession } = useWorkingSetActions();
 
-  if (!loaded) return <LoadingRows />;
   return (
     <ProjectRows
       rows={homeProjectRows(pinned, rows)}
       mainKeyId={mainObject ? navigationKeyId(mainObject.item.key) : null}
       mainTarget={mainTarget}
       onOpenArtifact={(item) => void openArtifact(item)}
-      onOpenSession={(session) =>
-        void openSession(agentSessionTargetFor(session), session, {
-          focus: "composer",
-        })
+      onOpenSession={async (session) => {
+        if (await guarded())
+          await openSession(agentSessionTargetFor(session), session, {
+            focus: "composer",
+            guarded: true,
+          });
+      }}
+      onClose={(key) =>
+        void closeItem(
+          key,
+          kept.some(
+            (item) => navigationKeyId(item.key) === navigationKeyId(key),
+          ),
+        )
       }
-      onClose={(key) => void closeItem(key)}
       onCloseActive={(row) => void closeActiveSession(row)}
+      project={
+        !sessions.current && sessions.sessions
+          ? {
+              sessions: sessions.sessions,
+              spaceName: (session) =>
+                session.scopeKind === "space"
+                  ? ((session.linked?.spaces ?? spaces).find(
+                      (space) =>
+                        space.id === session.spaceId ||
+                        space.path === session.spacePath,
+                    )?.name ?? null)
+                  : (session.linked?.machineName ?? rootName),
+              retry: sessions.refresh,
+            }
+          : undefined
+      }
     />
   );
 }

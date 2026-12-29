@@ -9,7 +9,7 @@ import type {
  * controls rendered under it; the open project's state otherwise.
  */
 export interface NavigationBinding {
-  store: NavigationStore;
+  store?: NavigationStore;
   fallback?: Pick<NavigationStoreState, "pinned" | "kept">;
 }
 

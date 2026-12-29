@@ -26,6 +26,7 @@ export {
 export {
   savedProjectSessionsSignature,
   useSavedProjectSessions,
+  useActiveProjectSessions,
   type SavedProjectSessions,
 } from "./use-saved-project-sessions";
 export { useExternalTerminalApp } from "./use-external-terminal-app";
