@@ -5,7 +5,9 @@ import {
   copyAddress,
   copyChoices,
 } from "@/features/project-copies";
-import { useSpace } from "@/features/space";
+import { savedProjectAccessDenied } from "@/platform/runtime/saved-project-error";
+import type { ProjectCopiesCatalog } from "@/platform/project-copies/copies-api";
+import { useSpace, type SpaceInfo } from "@/features/space";
 import {
   mergeLinkedCatalog,
   linkedCatalogSignature,
@@ -21,8 +23,83 @@ export interface SavedProjectSessions {
   active: AgentSession[];
   /** The last read failed; the previous list stays shown. */
   failed: boolean;
+  /** Ready to update Now ordering and settle ended sessions. */
+  current: boolean;
   /** Reads the list again. */
   refresh: () => void;
+}
+
+function linkedProject(
+  catalog: ProjectCopiesCatalog | null,
+  roots: SpaceInfo[],
+  key: string | undefined,
+) {
+  const group = groupForCopy(catalog, key ?? null);
+  const origin = catalog && key ? copyAddress(key, catalog) : null;
+  return group && origin && catalog && key
+    ? {
+        groupId: group.id,
+        origin,
+        admissions: group.admissions,
+        choices: copyChoices(catalog, group, key, roots),
+      }
+    : undefined;
+}
+
+export function savedProjectSessionsSignature(
+  catalog: ProjectCopiesCatalog,
+  roots: SpaceInfo[],
+  key: string,
+) {
+  return linkedCatalogSignature(linkedProject(catalog, roots, key));
+}
+
+/** Linked copies already reconcile per-source evidence in mergeLinkedCatalog. */
+function savedRows(
+  result: Awaited<ReturnType<typeof listSavedAgentSessions>>,
+  prior?: AgentSession[],
+) {
+  const rows = result.sessions.slice();
+  if (result.status === "partial" || result.cache.mode === "stale-snapshot") {
+    const listed = new Set(
+      rows.flatMap((row) =>
+        row.linked ? [] : [row.id, ...(row.aliasIds ?? [])],
+      ),
+    );
+    for (const row of prior ?? []) {
+      if (row.linked || listed.has(row.id)) continue;
+      if (
+        result.owner &&
+        row.owner &&
+        (result.owner.machineId !== row.owner.machineId ||
+          result.owner.participantId !== row.owner.participantId)
+      )
+        continue;
+      const reports = result.sources.filter(
+        (report) => report.source === row.source,
+      );
+      if (
+        result.cache.mode === "current" &&
+        reports.length &&
+        reports.every(
+          (report) =>
+            report.status === "ok" &&
+            !report.diagnostics.some(
+              ({ code }) =>
+                code === "acp-list-truncated" || code === "acp-list-skipped",
+            ),
+        )
+      )
+        continue;
+      rows.push({
+        ...row,
+        sourceUnavailable: true,
+        sourceHadTerminal: Boolean(row.sourceHadTerminal || row.runtime?.ptyId),
+        runtime: undefined,
+      });
+    }
+  }
+  return rows;
 }
 
 /**
@@ -32,62 +109,71 @@ export interface SavedProjectSessions {
  */
 export function useSavedProjectSessions(
   projectPath: string,
+  previous?: AgentSession[],
+  onDenied?: () => void,
 ): SavedProjectSessions {
   const { catalog } = useProjectCopies();
   const roots = useSpace((state) => state.rootSpaces);
   const key = roots.find((root) => root.path === projectPath)?.id;
-  const group = groupForCopy(catalog, key ?? null);
-  const origin = catalog && key ? copyAddress(key, catalog) : null;
-  const linked =
-    group && origin && catalog && key
-      ? {
-          groupId: group.id,
-          origin,
-          admissions: group.admissions,
-          choices: copyChoices(catalog, group, key, roots),
-        }
-      : undefined;
+  const linked = linkedProject(catalog, roots, key);
   const signature = linkedCatalogSignature(linked);
   const [snapshot, setSnapshot] = useState<{
     projectPath: string;
     signature: string;
     sessions: AgentSession[] | null;
     failed: boolean;
+    current: boolean;
   } | null>(null);
   const currentSnapshot =
     snapshot?.projectPath === projectPath && snapshot.signature === signature
       ? snapshot
       : null;
-  const sessions = currentSnapshot?.sessions ?? null;
+  const sessions = currentSnapshot?.sessions ?? previous ?? null;
+  const last = useRef({ projectPath, signature, sessions: previous });
+
   const failed = currentSnapshot?.failed ?? false;
   const request = useRef(0);
 
   const refresh = useCallback(() => {
     const current = ++request.current;
+    const prior =
+      last.current.projectPath === projectPath &&
+      last.current.signature === signature
+        ? last.current.sessions
+        : undefined;
     const read = async () => {
       const base = listSavedAgentSessions(projectPath);
       return linked
         ? mergeLinkedCatalog(
-            base.catch(() => readOwnLinkedSnapshot(linked, projectPath)),
+            base.catch((error: unknown) => {
+              if (savedProjectAccessDenied(error)) throw error;
+              return readOwnLinkedSnapshot(linked, projectPath);
+            }),
             linked,
             true,
             false,
             () => current === request.current,
+            undefined,
+            prior ? { sessions: prior } : null,
           )
         : base;
     };
     read().then(
       (result) => {
         if (current !== request.current) return;
+        const rows = savedRows(result, prior);
+        last.current = { projectPath, signature, sessions: rows };
         setSnapshot({
           projectPath,
           signature,
-          sessions: result.sessions,
+          sessions: rows,
           failed: result.status === "partial",
+          current: result.status === "ok" && result.cache.mode === "current",
         });
       },
       (error: unknown) => {
         if (current !== request.current) return;
+        if (savedProjectAccessDenied(error)) onDenied?.();
         console.warn("agent_sessions_list_saved failed:", error);
         setSnapshot((previous) => ({
           projectPath,
@@ -98,11 +184,12 @@ export function useSavedProjectSessions(
               ? previous.sessions
               : null,
           failed: true,
+          current: false,
         }));
       },
     );
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [projectPath, signature]);
+  }, [projectPath, signature, onDenied]);
 
   useEffect(() => {
     refresh();
@@ -115,5 +202,11 @@ export function useSavedProjectSessions(
     () => (sessions ? activeAgentSessions(sessions) : []),
     [sessions],
   );
-  return { sessions, active, failed, refresh };
+  return {
+    sessions,
+    active,
+    failed,
+    refresh,
+    current: currentSnapshot?.current ?? false,
+  };
 }

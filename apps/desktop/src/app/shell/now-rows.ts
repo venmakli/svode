@@ -29,13 +29,18 @@ import {
 export function useNowRows(
   input: Omit<NowInput, "shown">,
   sessionsRead: boolean,
+  displayPath?: string,
 ): NowRow[] {
   const projectPath = useNavigationState((state) =>
-    state.loaded ? state.projectPath : null,
+    state.loaded ? state.projectPath : (displayPath ?? null),
   );
   const shown = projectPath ? nowOrderOf(projectPath) : [];
   const rows = composeNow({ ...input, shown });
-  const order = useNowOrder(projectPath, rows.map(nowOrderRow), sessionsRead);
+  const order = useNowOrder(
+    projectPath,
+    rows.map(nowOrderRow),
+    sessionsRead && !displayPath,
+  );
   return order.map((index) => rows[index]);
 }
 

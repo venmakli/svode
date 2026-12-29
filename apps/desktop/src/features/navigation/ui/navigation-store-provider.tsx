@@ -1,17 +1,19 @@
 import type { ReactNode } from "react";
-import { NavigationStoreContext } from "../hooks/navigation-store-context";
-import type { NavigationStore } from "../model/navigation-store";
+import {
+  NavigationStoreContext,
+  type NavigationBinding,
+} from "../hooks/navigation-store-context";
 
 /** Binds the navigation controls inside to another project's state. */
 export function NavigationStoreProvider({
   store,
+  fallback,
   children,
-}: {
-  store: NavigationStore;
+}: NavigationBinding & {
   children: ReactNode;
 }) {
   return (
-    <NavigationStoreContext.Provider value={store}>
+    <NavigationStoreContext.Provider value={{ store, fallback }}>
       {children}
     </NavigationStoreContext.Provider>
   );

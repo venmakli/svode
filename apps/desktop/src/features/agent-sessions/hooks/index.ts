@@ -24,6 +24,7 @@ export {
   type AgentSessionSpace,
 } from "./use-agent-session-space";
 export {
+  savedProjectSessionsSignature,
   useSavedProjectSessions,
   type SavedProjectSessions,
 } from "./use-saved-project-sessions";

@@ -1,4 +1,4 @@
-import type { ReactNode } from "react";
+import { useCallback, useLayoutEffect, useState, type ReactNode } from "react";
 import { Button } from "@/components/ui/button";
 import { SidebarMenuItem } from "@/components/ui/sidebar";
 import { Skeleton } from "@/components/ui/skeleton";
@@ -12,6 +12,7 @@ import {
 } from "@/features/agent-sessions";
 import {
   homeProjectUnavailableReason,
+  rememberHomeProject,
   type HomeProjectAvailability,
 } from "@/features/home";
 import {
@@ -45,6 +46,7 @@ import {
 import { useWorkingSetActions } from "./working-set";
 
 interface HomeProjectItemsProps {
+  scope?: string;
   project: SpaceInfo;
   availability: HomeProjectAvailability;
   onActivateContent: () => void;
@@ -56,11 +58,17 @@ interface HomeProjectItemsProps {
  * live navigation of the active project, a separate read of any other.
  */
 export function HomeProjectItems({
+  scope,
   project,
   availability,
   onActivateContent,
   onBeforeNavigation,
 }: HomeProjectItemsProps) {
+  const [deniedScope, setDeniedScope] = useState<string>();
+  const denied = useCallback(() => {
+    if (scope) rememberHomeProject(scope, null);
+    setDeniedScope(scope);
+  }, [scope]);
   const activeRootId = useSpace((state) => state.activeRootId);
   if (availability !== "available" && availability !== "otherWindow") {
     return <MutedRow>{homeProjectUnavailableReason(availability)}</MutedRow>;
@@ -73,9 +81,15 @@ export function HomeProjectItems({
       />
     );
   }
+  if (!scope)
+    return <MutedRow>{homeProjectUnavailableReason("unverified")}</MutedRow>;
+  if (deniedScope === scope)
+    return <RetryRow onRetry={() => setDeniedScope(undefined)} />;
   return (
     <InactiveProjectItems
-      key={project.path}
+      denied={denied}
+      key={scope}
+      scope={scope}
       project={project}
       availability={availability}
       onActivateContent={onActivateContent}
@@ -122,18 +136,23 @@ function ActiveProjectItems({
 }
 
 function InactiveProjectItems({
+  denied,
+  scope,
   project,
   availability,
   onActivateContent,
 }: {
+  scope: string;
+  denied: () => void;
   project: SpaceInfo;
   availability: HomeProjectAvailability;
   onActivateContent: () => void;
 }) {
-  const items = useInactiveProjectItems(project);
+  const items = useInactiveProjectItems(project, scope, denied);
   return (
-    <NavigationStoreProvider store={items.navigation}>
+    <NavigationStoreProvider store={items.navigation} fallback={items.prior}>
       <InactiveProjectRows
+        scope={scope}
         project={project}
         availability={availability}
         items={items}
@@ -144,13 +163,24 @@ function InactiveProjectItems({
 }
 
 function InactiveProjectRows({
+  scope,
   project,
   availability,
-  items: { sessions, spaceName, sessionSpaceName, refresh, close, closeActive },
+  items: {
+    prior,
+    spaces,
+    sessions,
+    spaceName,
+    sessionSpaceName,
+    refresh,
+    close,
+    closeActive,
+  },
   onActivateContent,
 }: {
   project: SpaceInfo;
   availability: HomeProjectAvailability;
+  scope: string;
   items: ReturnType<typeof useInactiveProjectItems>;
   onActivateContent: () => void;
 }) {
@@ -173,9 +203,19 @@ function InactiveProjectRows({
       mainObject: null,
       described: null,
     },
-    sessions.sessions !== null,
+    sessions.current,
+    !loaded && prior ? project.path : undefined,
   );
-  const read = loaded && sessions.sessions !== null;
+  const read = (loaded || !!prior) && sessions.sessions !== null;
+  useLayoutEffect(() => {
+    if (read && sessions.sessions)
+      rememberHomeProject(scope, {
+        pinned,
+        kept,
+        sessions: sessions.sessions,
+        spaces,
+      });
+  }, [read, scope, pinned, kept, sessions.sessions, spaces]);
   const readFailed = failed || sessions.failed;
 
   if (!read) {
@@ -196,7 +236,11 @@ function InactiveProjectRows({
         }
         onClose={close}
         onCloseActive={closeActive}
-        project={{sessions:listed,spaceName:sessionSpaceName,retry:refresh}}
+        project={{
+          sessions: listed,
+          spaceName: sessionSpaceName,
+          retry: refresh,
+        }}
         spaceName={(key) =>
           key.kind === "space" || isSessionKey(key)
             ? null
@@ -232,7 +276,7 @@ function ProjectRows({
   project?: {
     sessions: readonly AgentSession[];
     spaceName: (session: AgentSession) => string | null;
-    retry?:()=>void;
+    retry?: () => void;
   };
   spaceName?: (key: NavigationKey) => string | null;
 }) {

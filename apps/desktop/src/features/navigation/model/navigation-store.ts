@@ -1,4 +1,5 @@
 import { createStore, type StoreApi } from "zustand/vanilla";
+import { savedProjectAccessDenied } from "@/platform/runtime/saved-project-error";
 import type { NavigationStateDto } from "../api/navigation";
 import {
   navigationKeyId,
@@ -53,7 +54,10 @@ export interface NavigationStoreState {
   /** Key ids with a pin, keep or removal in flight. */
   pendingKeyIds: ReadonlySet<string>;
 
-  setProject: (projectPath: string | null, interestReady?: Promise<void>) => void;
+  setProject: (
+    projectPath: string | null,
+    interestReady?: Promise<void>,
+  ) => void;
   /** Reads the state again; Desktop resolves the targets against their sources. */
   refresh: () => Promise<void>;
   pin: (item: NavigationItem) => Promise<void>;
@@ -81,6 +85,10 @@ export interface NavigationStoreState {
 
 export type NavigationStore = StoreApi<NavigationStoreState>;
 
+// Only unsettled saved-copy commands survive a row unmount. A remount
+// reconciles with the owner once those commands settle, without replay.
+const savedWrites = new Map<string, Map<string, Promise<void>>>();
+
 const EMPTY_SET: ReadonlySet<string> = new Set();
 
 /**
@@ -90,6 +98,7 @@ const EMPTY_SET: ReadonlySet<string> = new Set();
  */
 export function createNavigationStore(
   api: NavigationStateApi,
+  saved?: { scope: string; denied: () => void },
 ): NavigationStore {
   let generation = 0;
   let requested = 0;
@@ -107,10 +116,25 @@ export function createNavigationStore(
     ) {
       const projectPath = get().projectPath;
       if (!projectPath) return;
+      const pending = saved ? savedWrites.get(saved.scope) : undefined;
+      if (pending && keyIds.some((id) => pending.has(id))) return;
       const token = generation;
       const request = ++requested;
+      let finish: (() => void) | undefined;
+      const gate =
+        saved && keyIds.length
+          ? new Promise<void>((resolve) => {
+              finish = resolve;
+            })
+          : null;
+      if (saved && gate) {
+        const writes = pending ?? new Map<string, Promise<void>>();
+        savedWrites.set(saved.scope, writes);
+        for (const key of keyIds) writes.set(key, gate);
+      }
       setPending(keyIds, true);
       try {
+        if (!gate && pending) await Promise.all(pending.values());
         if (interestReady) await interestReady;
         if (!current(token, projectPath)) return;
         const state = await operation(projectPath);
@@ -123,7 +147,19 @@ export function createNavigationStore(
             revision: get().revision + 1,
           });
         }
+      } catch (error) {
+        if (saved && current(token, projectPath)) {
+          if (savedProjectAccessDenied(error)) saved.denied();
+          else if (gate) void get().refresh();
+        }
+        throw error;
       } finally {
+        if (saved && gate) {
+          const writes = savedWrites.get(saved.scope);
+          for (const id of keyIds) writes?.delete(id);
+          if (!writes?.size) savedWrites.delete(saved.scope);
+          finish?.();
+        }
         if (current(token, projectPath)) setPending(keyIds, false);
       }
     }
@@ -175,6 +211,16 @@ export function createNavigationStore(
           pendingKeyIds: EMPTY_SET,
         });
         if (!projectPath) return;
+        const pending = saved && savedWrites.get(saved.scope);
+        if (pending) {
+          const token = generation;
+          for (const [id, done] of pending) {
+            setPending([id], true);
+            void done.then(() => {
+              if (current(token, projectPath)) setPending([id], false);
+            });
+          }
+        }
         void get().refresh();
       },
 

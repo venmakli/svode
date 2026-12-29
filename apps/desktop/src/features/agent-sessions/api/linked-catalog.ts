@@ -127,7 +127,7 @@ export function projectLinkedRow(
 function rows(
   read: LinkedSessionSourceRead,
   source: LinkedSessionSourceView,
-  prior?: AgentSessionsListResult | null,
+  prior?: Pick<AgentSessionsListResult, "sessions"> | null,
 ): AgentSession[] {
   const live = read.list?.sessions ?? [];
   const previous =
@@ -188,7 +188,7 @@ export async function mergeLinkedCatalog(
   force: boolean,
   admit: (source: LinkedSessionSourceView) => boolean,
   readSource = getLinkedSessionSource,
-  prior?: AgentSessionsListResult | null,
+  prior?: Pick<AgentSessionsListResult, "sessions"> | null,
   activate = false,
 ): Promise<AgentSessionsListResult> {
   const targets = group.choices.filter(

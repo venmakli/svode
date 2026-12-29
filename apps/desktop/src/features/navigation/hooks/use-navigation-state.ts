@@ -137,8 +137,11 @@ export function useNavigationStateLifecycle(
  */
 export function useProjectNavigationStore(
   projectPath: string,
+  saved?: { scope: string; denied: () => void },
 ): NavigationStore {
-  const [store] = useState(() => createNavigationStore(savedNavigationApi));
+  const [store] = useState(() =>
+    createNavigationStore(savedNavigationApi, saved),
+  );
   useNavigationProject(store, projectPath);
   return store;
 }
@@ -147,8 +150,15 @@ export function useProjectNavigationStore(
 export function useNavigationState<T>(
   selector: (state: NavigationStoreState) => T,
 ): T {
-  const store = useContext(NavigationStoreContext) ?? navigationStore;
-  return useStore(store, selector);
+  const binding = useContext(NavigationStoreContext);
+  const fallback = binding?.fallback;
+  return useStore(binding?.store ?? navigationStore, (state) =>
+    selector(
+      fallback && !state.loaded
+        ? { ...state, pinned: fallback.pinned, kept: fallback.kept }
+        : state,
+    ),
+  );
 }
 
 export function getNavigationState(): NavigationStoreState {

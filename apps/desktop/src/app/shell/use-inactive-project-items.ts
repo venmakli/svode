@@ -1,4 +1,10 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import {
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useRef,
+  useState,
+} from "react";
 import { toast } from "sonner";
 import {
   agentSessionTargetFor,
@@ -6,7 +12,11 @@ import {
   type AgentSession,
   type SavedProjectSessions,
 } from "@/features/agent-sessions";
-import type { HomeProjectAvailability } from "@/features/home";
+import {
+  homeProjectSnapshot,
+  type HomeProjectSnapshot,
+  type HomeProjectAvailability,
+} from "@/features/home";
 import {
   hideNowRow,
   useProjectNavigationStore,
@@ -15,10 +25,12 @@ import {
   type NavigationStore,
 } from "@/features/navigation";
 import {
+  getSpaceSnapshot,
   readProjectSpaces,
   useSpaceActions,
   type SpaceInfo,
 } from "@/features/space";
+import { savedProjectAccessDenied } from "@/platform/runtime/saved-project-error";
 import { getNativeErrorMessage } from "@/platform/native/errors";
 import { useOpenSessionInMainArea } from "./agent-session-peek-host";
 import { passNavigationGuards } from "./navigation-guards";
@@ -34,6 +46,8 @@ const alreadyGuarded = () => Promise.resolve(true);
 export interface InactiveProjectItems {
   /** The project's navigation state, read through its Desktop owner. */
   navigation: NavigationStore;
+  prior?: HomeProjectSnapshot;
+  spaces: HomeProjectSnapshot["spaces"];
   sessions: SavedProjectSessions;
   /** The Space an artifact or session lives in, as the project names it. */
   spaceName: (spaceId: string | null | undefined) => string | null;
@@ -57,10 +71,17 @@ export interface InactiveProjectItems {
  */
 export function useInactiveProjectItems(
   project: SpaceInfo,
+  scope: string,
+  denied: () => void,
 ): InactiveProjectItems {
-  const navigation = useProjectNavigationStore(project.path);
-  const sessions = useSavedProjectSessions(project.path);
-  const spaces = useProjectSpaces(project.path);
+  const [prior] = useState(() => homeProjectSnapshot(scope));
+  const navigation = useProjectNavigationStore(project.path, { scope, denied });
+  const sessions = useSavedProjectSessions(
+    project.path,
+    prior?.sessions,
+    denied,
+  );
+  const spaces = useProjectSpaces(project.path, denied, prior?.spaces);
   const { refresh: refreshSessions } = sessions;
   const { refresh: refreshSpaces } = spaces;
 
@@ -81,11 +102,11 @@ export function useInactiveProjectItems(
   const sessionSpaceName = useCallback(
     (session: AgentSession) =>
       session.scopeKind === "space"
-        ? ((session.linked?.spaces??spaces.list).find(
+        ? ((session.linked?.spaces ?? spaces.list).find(
             (space) =>
               space.id === session.spaceId || space.path === session.spacePath,
           )?.name ?? null)
-        : session.linked?.machineName??project.name,
+        : (session.linked?.machineName ?? project.name),
     [project.name, spaces.list],
   );
   const close = useCallback(
@@ -113,6 +134,8 @@ export function useInactiveProjectItems(
 
   return {
     navigation,
+    prior,
+    spaces: spaces.list,
     sessions,
     spaceName,
     sessionSpaceName,
@@ -123,18 +146,27 @@ export function useInactiveProjectItems(
 }
 
 /** The registered Spaces of a project, read from its config. */
-function useProjectSpaces(projectPath: string) {
-  const [list, setList] = useState<SpaceInfo[]>([]);
+function useProjectSpaces(
+  projectPath: string,
+  denied: () => void,
+  initial: HomeProjectSnapshot["spaces"] = [],
+) {
+  const [list, setList] = useState(initial);
   const request = useRef(0);
   const refresh = useCallback(() => {
     const current = ++request.current;
     readProjectSpaces(projectPath).then(
       (spaces) => {
-        if (current === request.current) setList(spaces);
+        if (current === request.current)
+          setList(spaces.map(({ id, path, name }) => ({ id, path, name })));
       },
-      (error: unknown) => console.warn("list_spaces failed:", error),
+      (error: unknown) => {
+        if (current !== request.current) return;
+        if (savedProjectAccessDenied(error)) denied();
+        else console.warn("list_spaces failed:", error);
+      },
     );
-  }, [projectPath]);
+  }, [projectPath, denied]);
   useEffect(() => {
     refresh();
     return () => {
@@ -179,6 +211,13 @@ export function useOpenInactiveProjectItem(
   availability: HomeProjectAvailability,
   onActivateContent: () => void,
 ) {
+  const generation = useRef(0);
+  useLayoutEffect(() => {
+    const version = generation.current;
+    return () => {
+      generation.current = version + 1;
+    };
+  }, [project.id, project.path, availability]);
   const { activateHomeRoot } = useSpaceActions();
   const openArtifact = useOpenNavigationArtifact({
     onActivateContent,
@@ -191,8 +230,10 @@ export function useOpenInactiveProjectItem(
       item: NavigationResolvedItem,
       session: AgentSession | null,
     ): Promise<boolean> => {
+      const beforeGuard = generation.current;
       const elsewhere = availability === "otherWindow";
       if (!elsewhere && !(await passNavigationGuards())) return false;
+      if (beforeGuard !== generation.current) return false;
       const entry = await activateHomeRoot(project.id, {
         kind: "open",
         item: {
@@ -202,6 +243,12 @@ export function useOpenInactiveProjectItem(
         },
       });
       if (entry !== "opened") return entry === "otherWindow";
+      const selected = getSpaceSnapshot();
+      if (
+        selected.activeRootId !== project.id ||
+        selected.activeRootPath !== project.path
+      )
+        return false;
       if (!isSessionKey(item.key)) {
         await openArtifact(item);
       } else if (session) {
@@ -212,6 +259,13 @@ export function useOpenInactiveProjectItem(
       }
       return true;
     },
-    [activateHomeRoot, availability, openArtifact, openSession, project.id],
+    [
+      activateHomeRoot,
+      availability,
+      openArtifact,
+      openSession,
+      project.id,
+      project.path,
+    ],
   );
 }

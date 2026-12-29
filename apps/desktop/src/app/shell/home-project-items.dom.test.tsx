@@ -95,6 +95,13 @@ if (process.env.SVODE_HOME_PROJECT_ITEMS_DOM !== "1") {
     capabilities: { canResume: false, canOpenInChat: true },
   });
   let data: Record<string, ProjectData> = {};
+  let navigationHeld = Promise.resolve();
+  let partial = false;
+  let denied = false;
+  let spacesError: unknown;
+  let guardHeld = Promise.resolve();
+  let unkeepHeld = Promise.resolve();
+  let admission: string | null = null;
   let failReads = false;
   let failSessions = false;
   /** A session read in flight until it is released. */
@@ -111,12 +118,35 @@ if (process.env.SVODE_HOME_PROJECT_ITEMS_DOM !== "1") {
       commands.push([command, args]);
       const path = args.projectPath as string;
       switch (command) {
-        case "linked_project_copies":
-          return { localMachineId: "fixture-machine", groups: [] };
+        case "linked_project_copies": {
+          const address = {
+            machineId: "fixture-machine",
+            projectId: "credentials",
+          };
+          return {
+            localMachineId: "fixture-machine",
+            groups: admission
+              ? [
+                  {
+                    id: "group",
+                    home: address,
+                    members: [address],
+                    admissions: [{ address, token: admission }],
+                  },
+                ]
+              : [],
+          };
+        }
         case "navigation_read":
+          if (denied) throw { class: "address_denied" };
           if (failReads) throw new Error("unreadable");
-          return stateOf(path);
+          {
+            const result = stateOf(path);
+            await navigationHeld;
+            return result;
+          }
         case "navigation_unkeep":
+          await unkeepHeld;
           data[path].kept = data[path].kept.filter(
             (item) =>
               !(args.keys as Item["key"][]).some(
@@ -154,7 +184,7 @@ if (process.env.SVODE_HOME_PROJECT_ITEMS_DOM !== "1") {
           if (failReads || failSessions) throw new Error("unreadable");
           await sessionsHeld;
           return {
-            status: "ok",
+            status: partial ? "partial" : "ok",
             generatedAt: "",
             projectPath: path,
             sessions: data[path].sessions,
@@ -163,6 +193,7 @@ if (process.env.SVODE_HOME_PROJECT_ITEMS_DOM !== "1") {
             cache: { mode: "current" },
           };
         case "list_spaces":
+          if (spacesError) throw spacesError;
           return [];
         default:
           return [];
@@ -193,6 +224,8 @@ if (process.env.SVODE_HOME_PROJECT_ITEMS_DOM !== "1") {
     clearActiveSpace() {},
   };
   let allow = true;
+  let destination: string | undefined;
+  let selected: string | undefined;
   let otherWindows: string[] = [];
   const calls = {
     guard: 0,
@@ -205,11 +238,19 @@ if (process.env.SVODE_HOME_PROJECT_ITEMS_DOM !== "1") {
     ...space,
     useSpace: (selector?: (value: typeof spaceState) => unknown) =>
       selector ? selector(spaceState) : spaceState,
-    getSpaceSnapshot: () => spaceState,
+    getSpaceSnapshot: () =>
+      selected
+        ? {
+            ...spaceState,
+            activeRootId: selected,
+            activeRootPath: project(selected).path,
+          }
+        : spaceState,
     useSpaceActions: () => ({
       activateHomeRoot: async (id: string, request: unknown) => {
         calls.activate.push([id, request]);
         if (otherWindows.includes(id)) return "otherWindow";
+        selected = destination ?? id;
         return "opened";
       },
     }),
@@ -217,6 +258,7 @@ if (process.env.SVODE_HOME_PROJECT_ITEMS_DOM !== "1") {
   mock.module("./navigation-guards", () => ({
     passNavigationGuards: async () => {
       calls.guard++;
+      await guardHeld;
       return allow;
     },
   }));
@@ -259,25 +301,42 @@ if (process.env.SVODE_HOME_PROJECT_ITEMS_DOM !== "1") {
   const settle = () => new Promise((resolve) => setTimeout(resolve, 20));
 
   type Availability = "available" | "otherWindow" | "missing" | "broken";
+  const { useHomeProjectScopes } = await import("@/features/home");
+  function List({
+    id,
+    availability,
+  }: {
+    id: string | null;
+    availability: Availability;
+  }) {
+    const scopes = useHomeProjectScopes();
+    return id ? (
+      <HomeProjectItems
+        scope={scopes.get(id)}
+        project={spaceState.rootSpaces.find((root) => root.id === id)!}
+        availability={availability}
+        onActivateContent={() => {}}
+        onBeforeNavigation={async () => true}
+      />
+    ) : null;
+  }
+
   async function render(
     id: string,
     availability: Availability = "available",
     status: "ready" | "missing" = "ready",
   ) {
     await act(async () => root.render(null));
-    // The fixture is an independent project, not a linked-copy group.
     spaceState.rootSpaces = [project("active"), project(id, status)];
+    await show(id, availability);
+  }
+  async function show(id: string, availability: Availability) {
     await act(async () =>
       root.render(
         <TooltipProvider delayDuration={0}>
           <SidebarProvider>
             <ul>
-              <HomeProjectItems
-                project={project(id, status)}
-                availability={availability}
-                onActivateContent={() => {}}
-                onBeforeNavigation={async () => true}
-              />
+              <List id={id} availability={availability} />
             </ul>
           </SidebarProvider>
         </TooltipProvider>,
@@ -301,8 +360,14 @@ if (process.env.SVODE_HOME_PROJECT_ITEMS_DOM !== "1") {
   function reset(next: Record<string, ProjectData>) {
     data = next;
     failReads = false;
+    partial = denied = false;
+    spacesError = undefined;
+    guardHeld = Promise.resolve();
+    admission = null;
+    navigationHeld = sessionsHeld = unkeepHeld = Promise.resolve();
     failSessions = false;
     allow = true;
+    selected = destination = undefined;
     otherWindows = [];
     calls.guard = 0;
     calls.activate = [];
@@ -372,6 +437,36 @@ if (process.env.SVODE_HOME_PROJECT_ITEMS_DOM !== "1") {
       ["notes", { kind: "open", item: page("plan.md") }],
     ]);
     expect(calls.opened).toEqual([]);
+  });
+
+  test("a change of destination while activating never opens the object in a different copy", async () => {
+    reset({ "/projects/notes": notes() });
+    await render("notes");
+    destination = "elsewhere";
+    await act(async () => row("plan.md").click());
+    expect(calls.opened).toEqual([]);
+  });
+
+  test("a pending guard cannot activate a project handed off to another window", async () => {
+    reset({ "/projects/guard": notes() });
+    await render("guard");
+    const guard = Promise.withResolvers<void>();
+    guardHeld = guard.promise;
+    await act(async () => row("plan.md").click());
+    await show("guard", "otherWindow");
+    await act(async () => guard.resolve());
+    expect(calls.activate).toEqual([]);
+  });
+
+  test("a missing caption is nonblocking, but explicit access refusal clears rows", async () => {
+    reset({ "/projects/captions": notes() });
+    spacesError = new Error("busy");
+    await render("captions");
+    expect(rows()).toHaveLength(3);
+    spacesError = { class: "address_denied" };
+    await render("captions");
+    expect(rows()).toEqual([]);
+    expect(text()).toContain(m.app_retry());
   });
 
   test("menu actions change the project's own navigation state", async () => {
@@ -562,12 +657,164 @@ if (process.env.SVODE_HOME_PROJECT_ITEMS_DOM !== "1") {
     expect(text().includes(m.home_project_items_empty())).toBe(true);
   });
 
+  test("reopen keeps the same DOM through either order of replies, without reads while collapsed", async () => {
+    reset({ "/projects/hold": notes() });
+    await render("hold");
+    const before = rows();
+    for (const navigationFirst of [true, false]) {
+      await act(async () => root.render(null));
+      commands.length = 0;
+      await act(async () => window.dispatchEvent(new window.Event("focus")));
+      expect(commands).toEqual([]);
+      const nav = Promise.withResolvers<void>();
+      const list = Promise.withResolvers<void>();
+      navigationHeld = nav.promise;
+      sessionsHeld = list.promise;
+      await render("hold");
+      const first = row("roadmap.md");
+      expect(rows()).toEqual(before);
+      expect(document.querySelector("[data-slot=skeleton]")).toBeNull();
+      expect(
+        document.querySelector(
+          `[aria-label='${m.navigation_unpin_item({ title: "roadmap.md" })}']`,
+        ),
+      ).not.toBeNull();
+      await act(async () => row("plan.md").click());
+      expect(calls.opened.at(-1)).toBe("plan.md");
+      await act(async () => (navigationFirst ? nav : list).resolve());
+      expect(rows()).toEqual(before);
+      expect(row("roadmap.md")).toBe(first);
+      await act(async () => (navigationFirst ? list : nav).resolve());
+      expect(rows()).toEqual(before);
+      expect(row("roadmap.md")).toBe(first);
+    }
+  });
+
+  test("a close settles once through remount, and an older read cannot restore it", async () => {
+    reset({ "/projects/write": notes() });
+    await render("write");
+    const nav = Promise.withResolvers<void>();
+    navigationHeld = nav.promise;
+    await render("write");
+    const close = () =>
+      document
+        .querySelector<HTMLButtonElement>(
+          `[aria-label='${m.navigation_close_item({ title: "plan.md" })}']`,
+        )!
+        .click();
+    const write = Promise.withResolvers<void>();
+    unkeepHeld = write.promise;
+    await act(async () => close());
+    await render("write");
+    await act(async () => close());
+    expect(
+      commands.filter(([name]) => name === "navigation_unkeep"),
+    ).toHaveLength(1);
+    await act(async () => write.resolve());
+    await act(async () => nav.resolve());
+    expect(row("plan.md")).toBeUndefined();
+  });
+
+  test("empty is ready, an error retains it, and first load with no data can retry", async () => {
+    reset({ "/projects/none": { pinned: [], kept: [], sessions: [] } });
+    const held = Promise.withResolvers<void>();
+    navigationHeld = held.promise;
+    await render("none");
+    expect(document.querySelector("[data-slot=skeleton]")).not.toBeNull();
+    await act(async () => held.resolve());
+    expect(text()).toContain(m.home_project_items_empty());
+    failReads = true;
+    await render("none");
+    expect(text()).toContain(m.home_project_items_empty());
+    expect(text()).toContain(m.app_retry());
+    failReads = false;
+    data["/projects/none"] = notes();
+    await act(async () =>
+      [...document.querySelectorAll("button")]
+        .find((button) => button.textContent === m.app_retry())!
+        .click(),
+    );
+    expect(rows()).toHaveLength(3);
+  });
+
+  test("unread sources retain unavailable rows until a complete list", async () => {
+    reset({
+      "/projects/part": {
+        pinned: [],
+        kept: [],
+        sessions: [running("codex:active", "Activity")],
+      },
+    });
+    await render("part");
+    partial = true;
+    data["/projects/part"].sessions = [];
+    await render("part");
+    expect(row("Activity")).toBeDefined();
+    expect(text()).toContain(m.app_retry());
+    await act(async () => row("Activity").click());
+    expect(calls.activate).toEqual([]);
+    partial = false;
+    await render("part");
+    expect(rows()).toEqual([]);
+  });
+
+  test("access refusal evicts the projection and late reads cannot outlive a registration", async () => {
+    reset({ "/projects/revoked": notes() });
+    await render("revoked");
+    denied = true;
+    await render("revoked");
+    expect(rows()).toEqual([]);
+    expect(text()).toContain(m.app_retry());
+    denied = false;
+    const nav = Promise.withResolvers<void>();
+    navigationHeld = nav.promise;
+    await render("revoked");
+    expect(rows()).toEqual([]);
+    await act(async () => nav.resolve());
+    expect(rows()).toHaveLength(3);
+    const late = Promise.withResolvers<void>();
+    navigationHeld = late.promise;
+    await render("revoked");
+    spaceState.rootSpaces = [project("active")];
+    await act(async () =>
+      root.render(<List id={null} availability="available" />),
+    );
+    await act(async () => late.resolve());
+    const newRead = Promise.withResolvers<void>();
+    navigationHeld = newRead.promise;
+    data["/projects/revoked"] = { pinned: [], kept: [], sessions: [] };
+    await render("revoked");
+    expect(rows()).toEqual([]);
+    await act(async () => newRead.resolve());
+    expect(text()).toContain(m.home_project_items_empty());
+  });
+
+  test("rotating an admission discards the previous group projection", async () => {
+    reset({ "/projects/credentials": notes() });
+    admission = "first";
+    await render("credentials");
+    expect(rows()).toHaveLength(3);
+    const gate = Promise.withResolvers<void>();
+    navigationHeld = gate.promise;
+    admission = "replacement";
+    await act(async () => window.dispatchEvent(new window.Event("focus")));
+    await act(settle);
+    expect(rows()).toEqual([]);
+    await act(async () => gate.resolve());
+    expect(rows()).toHaveLength(3);
+  });
+
   test("a failed read offers Retry", async () => {
     reset({ "/projects/notes": notes() });
     failReads = true;
     await render("notes");
     expect(text().includes(m.home_project_items_failed())).toBe(true);
     failReads = false;
+    partial = denied = false;
+    spacesError = undefined;
+    guardHeld = Promise.resolve();
+    admission = null;
+    navigationHeld = sessionsHeld = unkeepHeld = Promise.resolve();
     const retry = [...document.querySelectorAll("button")].find(
       (button) => button.textContent === m.app_retry(),
     )!;
@@ -595,6 +842,8 @@ if (process.env.SVODE_HOME_PROJECT_ITEMS_DOM !== "1") {
     reset({});
     await render("gone", "missing", "missing");
     expect(text().includes(m.home_project_missing())).toBe(true);
-    expect(commands).toEqual([]);
+    expect(
+      commands.filter(([command]) => command !== "linked_project_copies"),
+    ).toEqual([]);
   });
 }

@@ -49,7 +49,7 @@ import {
 } from "@/features/navigation";
 import { type AppSettingsSection } from "@/features/settings";
 import { UserSettingsFooter } from "./user-settings-footer";
-import { HomeSidebar } from "@/features/home";
+import { HomeSidebar, useHomeProjectScopes } from "@/features/home";
 import { setCurrentAppWindowTitle } from "@/platform/native/window";
 import {
   SHELL_SIDEBAR_WIDTH_DEFAULT,
@@ -291,6 +291,7 @@ function ShellLayoutContent({
     />
   );
 
+  const projectScopes = useHomeProjectScopes();
   const sidebar =
     view === "home" ? (
       <HomeSidebar
@@ -301,6 +302,7 @@ function ShellLayoutContent({
         onSearch={(project) => void openHomeProjectSearch(project)}
         projectItems={(project, availability) => (
           <HomeProjectItems
+            scope={projectScopes.get(project.id)}
             project={project}
             availability={availability}
             onActivateContent={onActivateContent}
