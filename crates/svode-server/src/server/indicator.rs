@@ -66,7 +66,7 @@ pub(super) fn run(args: impl Iterator<Item = OsString>) -> Result<ExitCode> {
         (None, mpsc::channel(1).1)
     };
 
-    let labels = ui::labels(&config);
+    let menu = ui::Menu::new(config.clone());
     let (actions, inbox) = mpsc::unbounded_channel();
     #[cfg(target_os = "linux")]
     let (updates, events) = mpsc::unbounded_channel();
@@ -81,7 +81,7 @@ pub(super) fn run(args: impl Iterator<Item = OsString>) -> Result<ExitCode> {
     runtime.block_on(async {
         tokio::select! {
             outcome = controller::serve(&config, expected, requests, inbox, updates) => outcome,
-            outcome = native::run(labels, actions, events) => outcome,
+            outcome = native::run(menu, actions, events) => outcome,
         }
     })?;
     #[cfg(not(target_os = "linux"))]
@@ -94,7 +94,7 @@ pub(super) fn run(args: impl Iterator<Item = OsString>) -> Result<ExitCode> {
             ));
         })?;
     #[cfg(not(target_os = "linux"))]
-    native::run(labels, resident, actions, events)?;
+    native::run(menu, resident, actions, events)?;
     Ok(ExitCode::SUCCESS)
 }
 

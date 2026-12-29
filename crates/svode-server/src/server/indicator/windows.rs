@@ -2,7 +2,7 @@
 //! the passive observer. The UI thread never joins or launches a server.
 
 use super::Result;
-use super::ui::{Action, Labels, Update};
+use super::ui::{Action, Menu, MenuView, Prompt, Update};
 use std::cell::{Cell, OnceCell, RefCell};
 use std::io;
 use std::process::{Command, Stdio};
@@ -50,6 +50,64 @@ fn wide(text: &str) -> Vec<u16> {
     text.encode_utf16().chain([0]).collect()
 }
 
+fn tooltip(title: &str) -> [u16; 128] {
+    let mut tip = [0; 128];
+    for (dest, unit) in tip.iter_mut().take(127).zip(title.encode_utf16()) {
+        *dest = unit;
+    }
+    tip
+}
+
+// TrackPopupMenu owns the keyboard selection. Keep its command items and
+// update just the disabled prefix and command availability in place.
+fn update_popup(popup: HMENU, before: &MenuView, after: &MenuView) {
+    // SAFETY: called synchronously in the menu loop, before DestroyMenu.
+    unsafe {
+        for (index, row) in after.rows.iter().enumerate() {
+            if index >= before.rows.len() {
+                InsertMenuW(
+                    popup,
+                    index as u32,
+                    MF_BYPOSITION | MF_GRAYED,
+                    0,
+                    wide(row).as_ptr(),
+                );
+            } else if before.rows[index] != *row {
+                ModifyMenuW(
+                    popup,
+                    index as u32,
+                    MF_BYPOSITION | MF_GRAYED,
+                    0,
+                    wide(row).as_ptr(),
+                );
+            }
+        }
+        for index in (after.rows.len()..before.rows.len()).rev() {
+            RemoveMenu(popup, index as u32, MF_BYPOSITION);
+        }
+        if before.retry != after.retry {
+            if after.retry {
+                InsertMenuW(
+                    popup,
+                    after.rows.len() as u32,
+                    MF_BYPOSITION | MF_STRING,
+                    RETRY,
+                    wide(after.labels.retry).as_ptr(),
+                );
+            } else {
+                RemoveMenu(popup, RETRY as u32, MF_BYCOMMAND);
+            }
+        }
+        if before.stop != after.stop {
+            EnableMenuItem(
+                popup,
+                STOP as u32,
+                MF_BYCOMMAND | if after.stop { MF_ENABLED } else { MF_GRAYED },
+            );
+        }
+    }
+}
+
 thread_local! {
     static UI: OnceCell<Indicator> = const { OnceCell::new() };
 }
@@ -59,12 +117,12 @@ struct Indicator {
     icon: Option<NOTIFYICONDATAW>,
     taskbar_created: u32,
     icon_present: Cell<bool>,
-    labels: &'static Labels,
+    icon_label: Cell<&'static str>,
     actions: UnboundedSender<Action>,
     updates: Receiver<Update>,
-    menu: RefCell<Option<Update>>,
+    menu: RefCell<Menu>,
     // TrackPopupMenu pumps nested messages. Never hold a borrow across it.
-    tracking: Cell<bool>,
+    tracking: Cell<Option<HMENU>>,
     pending_menu: Cell<bool>,
     anchor: Cell<Option<POINT>>,
     dialog: Cell<Option<Dialog>>,
@@ -82,7 +140,9 @@ struct Dialog {
 
 impl Indicator {
     fn install_icon(&self) {
-        let Some(icon) = &self.icon else { return };
+        let Some(mut icon) = self.icon else { return };
+        icon.szTip = tooltip(self.icon_label.get());
+        let icon = &icon;
         // SAFETY: the icon and the receiving HWND live for the complete event loop.
         unsafe {
             if Shell_NotifyIconW(NIM_ADD, icon) != 0 || Shell_NotifyIconW(NIM_MODIFY, icon) != 0 {
@@ -95,11 +155,25 @@ impl Indicator {
         }
     }
 
+    fn update_icon(&self, title: &'static str) {
+        if self.icon_label.replace(title) == title {
+            return;
+        }
+        if let Some(mut icon) = self.icon {
+            icon.uFlags = NIF_TIP | NIF_SHOWTIP;
+            icon.szTip = tooltip(title);
+            // SAFETY: the shell copies this title synchronously.
+            if unsafe { Shell_NotifyIconW(NIM_MODIFY, &icon) } == 0 {
+                self.icon_present.set(false);
+            }
+        }
+    }
+
     fn quit(&self) {
         self.exiting.set(true);
         // SAFETY: the main thread owns the menu loop and message queue.
         unsafe {
-            if self.tracking.get() {
+            if self.tracking.get().is_some() {
                 EndMenu();
             }
             PostQuitMessage(0);
@@ -113,7 +187,6 @@ impl Indicator {
     }
 
     fn refresh(&self) {
-        self.menu.replace(None);
         self.send(Action::Refresh);
     }
 
@@ -121,64 +194,58 @@ impl Indicator {
         if self.dialog.get().is_some() {
             // SAFETY: this thread owns the visible confirmation.
             unsafe { SetForegroundWindow(self.window) };
-        } else if !self.tracking.get() {
+        } else if self.tracking.get().is_none() {
             self.pending_menu.set(true);
             self.refresh();
         }
     }
 
     fn tick(&self) {
+        let mut received = false;
         loop {
             match self.updates.try_recv() {
                 Ok(Update::Menu {
-                    rows,
-                    retry,
-                    stop,
+                    summary,
+                    icon,
                     reveal,
                 }) => {
-                    let menu = Update::Menu {
-                        rows,
-                        retry,
-                        stop,
-                        reveal: false,
-                    };
-                    let changed = self.menu.borrow().as_ref() != Some(&menu);
-                    self.menu.replace(Some(menu));
-                    if self.dialog.get().is_none() && (reveal || (changed && self.tracking.get())) {
+                    received = true;
+                    self.update_icon(icon);
+                    let previous = self.menu.borrow().render();
+                    self.menu.borrow_mut().summary = summary;
+                    if let Some(popup) = self.tracking.get() {
+                        let next = self.menu.borrow().render();
+                        update_popup(popup, &previous, &next);
+                    } else if reveal && self.dialog.get().is_none() {
                         self.pending_menu.set(true);
-                        if self.tracking.get() {
-                            // SAFETY: close this exact thread's menu before replacing its rows.
-                            unsafe { EndMenu() };
-                        }
                     }
                 }
-                Ok(Update::Confirm {
-                    id,
-                    title,
-                    message,
-                    work,
-                }) => {
-                    self.show_dialog(Some(id), &title, &format!("{message}\n\n{work}"));
-                }
-                Ok(Update::Notice(text)) => self.show_dialog(None, self.labels.icon, &text),
+                Ok(Update::Dialog { id, prompt }) => self.show_dialog(id, prompt),
                 Ok(Update::Dismiss) => self.dismiss(),
                 Err(TryRecvError::Disconnected) => return self.quit(),
                 Err(TryRecvError::Empty) => break,
             }
         }
-        if self.pending_menu.get() && !self.tracking.get() && self.dialog.get().is_none() {
-            let menu = self.menu.borrow().clone();
-            if let Some(Update::Menu {
-                rows, retry, stop, ..
-            }) = menu
-            {
-                self.pending_menu.set(false);
-                self.popup(&rows, retry, stop);
-            }
+        if received
+            && self.pending_menu.get()
+            && self.tracking.get().is_none()
+            && self.dialog.get().is_none()
+        {
+            self.pending_menu.set(false);
+            self.menu.borrow_mut().open();
+            let view = self.menu.borrow().render();
+            self.update_icon(view.labels.icon);
+            self.popup(view);
         }
     }
 
-    fn popup(&self, rows: &[String], retry: bool, stop: bool) {
+    fn popup(&self, view: MenuView) {
+        let MenuView {
+            rows,
+            retry,
+            stop,
+            labels,
+        } = view;
         // SAFETY: AppendMenuW copies each terminated string. The menu is
         // owned until the synchronous popup returns, including nested ticks.
         unsafe {
@@ -187,25 +254,20 @@ impl Indicator {
                 return self.quit();
             }
             for row in rows {
-                AppendMenuW(popup, MF_GRAYED, 0, wide(row).as_ptr());
+                AppendMenuW(popup, MF_GRAYED, 0, wide(&row).as_ptr());
             }
             if retry {
-                AppendMenuW(popup, MF_STRING, RETRY, wide(self.labels.retry).as_ptr());
+                AppendMenuW(popup, MF_STRING, RETRY, wide(labels.retry).as_ptr());
             }
             AppendMenuW(popup, MF_SEPARATOR, 0, null());
-            AppendMenuW(popup, MF_STRING, OPEN, wide(self.labels.open).as_ptr());
-            AppendMenuW(
-                popup,
-                MF_STRING,
-                SETTINGS,
-                wide(self.labels.settings).as_ptr(),
-            );
+            AppendMenuW(popup, MF_STRING, OPEN, wide(labels.open).as_ptr());
+            AppendMenuW(popup, MF_STRING, SETTINGS, wide(labels.settings).as_ptr());
             AppendMenuW(popup, MF_SEPARATOR, 0, null());
             AppendMenuW(
                 popup,
                 if stop { MF_STRING } else { MF_GRAYED },
                 STOP,
-                wide(self.labels.stop).as_ptr(),
+                wide(labels.stop).as_ptr(),
             );
             let point = self.anchor.get().unwrap_or_else(|| {
                 let mut point = POINT::default();
@@ -214,7 +276,7 @@ impl Indicator {
             });
             self.anchor.set(Some(point));
             SetForegroundWindow(self.window);
-            self.tracking.set(true);
+            self.tracking.set(Some(popup));
             let choice = TrackPopupMenu(
                 popup,
                 TPM_RIGHTBUTTON | TPM_RETURNCMD | TPM_NONOTIFY,
@@ -224,18 +286,19 @@ impl Indicator {
                 self.window,
                 null(),
             ) as usize;
-            self.tracking.set(false);
+            self.tracking.set(None);
             DestroyMenu(popup);
             PostMessageW(self.window, WM_NULL, 0, 0);
             if self.exiting.get() || self.pending_menu.get() || self.dialog.get().is_some() {
                 return;
             }
             self.anchor.set(None);
+            let current = self.menu.borrow().render();
             match choice {
                 OPEN => self.send(Action::Open),
                 SETTINGS => self.send(Action::Settings),
-                STOP if stop => self.send(Action::Stop),
-                RETRY if retry => self.request_menu(),
+                STOP if current.stop => self.send(Action::Stop),
+                RETRY if current.retry => self.request_menu(),
                 _ => self.restore_focus(),
             }
         }
@@ -283,13 +346,17 @@ impl Indicator {
         self.restore_focus();
     }
 
-    fn show_dialog(&self, id: Option<u64>, title: &str, body: &str) {
+    fn show_dialog(&self, id: Option<u64>, prompt: Prompt) {
+        let body = match prompt.work {
+            Some(work) => format!("{}\n\n{work}", prompt.message),
+            None => prompt.message,
+        };
         self.dismiss();
         self.pending_menu.set(false);
         // SAFETY: all controls are standard system classes. Win32 copies the
         // UTF-16 captions before returning. Only our event thread uses them.
         unsafe {
-            if self.tracking.get() {
+            if self.tracking.get().is_some() {
                 EndMenu();
             }
             let mut metrics = NONCLIENTMETRICSW {
@@ -339,7 +406,7 @@ impl Indicator {
             let confirm = if id.is_some() {
                 child(
                     w!("BUTTON"),
-                    self.labels.confirm,
+                    prompt.confirm,
                     BS_PUSHBUTTON as u32,
                     width - 200,
                     height - 48,
@@ -353,9 +420,9 @@ impl Indicator {
             let cancel = child(
                 w!("BUTTON"),
                 if id.is_some() {
-                    self.labels.cancel
+                    prompt.cancel
                 } else {
-                    self.labels.ok
+                    prompt.ok
                 },
                 BS_DEFPUSHBUTTON as u32,
                 width - if id.is_some() { 336 } else { 144 },
@@ -379,7 +446,7 @@ impl Indicator {
                 self.dismiss();
                 return self.quit();
             }
-            SetWindowTextW(self.window, wide(title).as_ptr());
+            SetWindowTextW(self.window, wide(prompt.title).as_ptr());
             ShowWindow(self.window, SW_SHOW);
             SetForegroundWindow(self.window);
             SetFocus(cancel);
@@ -443,7 +510,7 @@ unsafe extern "system" fn procedure(
 }
 
 pub(super) fn run(
-    labels: &'static Labels,
+    menu: Menu,
     resident: bool,
     actions: UnboundedSender<Action>,
     updates: Receiver<Update>,
@@ -473,7 +540,7 @@ pub(super) fn run(
         let window = CreateWindowExW(
             WS_EX_TOOLWINDOW,
             CLASS,
-            wide(labels.icon).as_ptr(),
+            wide(menu.labels.icon).as_ptr(),
             WS_POPUP | WS_CAPTION | WS_SYSMENU,
             (area.left + area.right - width) / 2,
             (area.top + area.bottom - height) / 2,
@@ -508,10 +575,6 @@ pub(super) fn run(
             if handle.is_null() {
                 return Err(io::Error::last_os_error().into());
             }
-            let mut tip = [0; 128];
-            for (dest, unit) in tip.iter_mut().take(127).zip(labels.icon.encode_utf16()) {
-                *dest = unit;
-            }
             Some(NOTIFYICONDATAW {
                 cbSize: size_of::<NOTIFYICONDATAW>() as u32,
                 hWnd: window,
@@ -519,7 +582,6 @@ pub(super) fn run(
                 uFlags: NIF_ICON | NIF_MESSAGE | NIF_TIP | NIF_SHOWTIP,
                 uCallbackMessage: TRAY,
                 hIcon: handle,
-                szTip: tip,
                 Anonymous: NOTIFYICONDATAW_0 {
                     uVersion: NOTIFYICON_VERSION_4,
                 },
@@ -534,11 +596,11 @@ pub(super) fn run(
                 icon,
                 taskbar_created,
                 icon_present: Cell::new(false),
-                labels,
+                icon_label: Cell::new(menu.labels.icon),
                 actions,
                 updates,
-                menu: RefCell::new(None),
-                tracking: Cell::new(false),
+                menu: RefCell::new(menu),
+                tracking: Cell::new(None),
                 pending_menu: Cell::new(false),
                 anchor: Cell::new(None),
                 dialog: Cell::new(None),

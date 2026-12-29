@@ -1,7 +1,7 @@
 //! Text and commands shared by the native server indicators. Only the
 //! confirmation, never a tooltip/status row, receives the full inventory.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use svode_protocol::RequestAddress;
 use svode_runtime::lifecycle::{BootStart, LifecycleStatus, RuntimeMode, Work};
 use svode_runtime::local::observation::WorkSummary;
@@ -17,22 +17,53 @@ pub(super) enum Action {
     Confirm(u64),
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub(super) enum Update {
     Menu {
-        rows: Vec<String>,
-        retry: bool,
-        stop: bool,
+        summary: MenuSummary,
+        icon: &'static str,
         reveal: bool,
     },
-    Confirm {
-        id: u64,
-        title: String,
-        message: String,
-        work: String,
+    Dialog {
+        id: Option<u64>,
+        prompt: Prompt,
     },
     Dismiss,
-    Notice(String),
+}
+
+// Exact private GTK wire format. Neither the observer token nor the
+// native callback id leaves the indicator process.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub(super) struct Prompt {
+    pub title: &'static str,
+    pub message: String,
+    pub work: Option<String>,
+    pub cancel: &'static str,
+    pub confirm: &'static str,
+    pub ok: &'static str,
+}
+
+impl Prompt {
+    fn new(labels: &Labels, message: String, work: Option<String>) -> Self {
+        Self {
+            title: if work.is_some() {
+                labels.question
+            } else {
+                labels.icon
+            },
+            message,
+            work,
+            cancel: labels.cancel,
+            confirm: labels.confirm,
+            ok: labels.ok,
+        }
+    }
+}
+
+pub(super) fn notice(labels: &Labels, text: &str) -> Update {
+    Update::Dialog {
+        id: None,
+        prompt: Prompt::new(labels, text.into(), None),
+    }
 }
 
 include!(concat!(env!("OUT_DIR"), "/indicator.rs"));
@@ -49,7 +80,41 @@ pub(super) fn labels(config: &Path) -> &'static Labels {
     }
 }
 
-pub(super) fn menu(labels: &Labels, summary: &MenuSummary, reveal: bool) -> Update {
+// Native menus can outlive a preference change. Only the opening callback
+// selects a new set of captions. Observer updates replace the facts only.
+pub(super) struct Menu {
+    config: PathBuf,
+    pub labels: &'static Labels,
+    pub summary: MenuSummary,
+}
+
+impl Menu {
+    pub fn new(config: PathBuf) -> Self {
+        Self {
+            labels: labels(&config),
+            config,
+            summary: MenuSummary::checking(),
+        }
+    }
+
+    pub fn open(&mut self) {
+        self.labels = labels(&self.config);
+    }
+
+    pub fn render(&self) -> MenuView {
+        menu(self.labels, &self.summary)
+    }
+}
+
+#[derive(serde::Serialize)]
+pub(super) struct MenuView {
+    pub labels: &'static Labels,
+    pub rows: Vec<String>,
+    pub retry: bool,
+    pub stop: bool,
+}
+
+fn menu(labels: &'static Labels, summary: &MenuSummary) -> MenuView {
     let mut rows = vec![labels.icon.to_string()];
     rows.push(
         match summary.phase {
@@ -113,11 +178,11 @@ pub(super) fn menu(labels: &Labels, summary: &MenuSummary, reveal: bool) -> Upda
             .into(),
         );
     }
-    Update::Menu {
+    MenuView {
+        labels,
         rows,
         retry: summary.phase == Phase::Unknown,
         stop: summary.can_stop(),
-        reveal,
     }
 }
 
@@ -187,16 +252,14 @@ pub(super) fn confirmation(
             .collect::<Vec<_>>()
             .join("\n\n")
     };
-    Update::Confirm {
-        id,
-        title: labels.question.into(),
-        message: parts.join(" "),
-        work,
+    Update::Dialog {
+        id: Some(id),
+        prompt: Prompt::new(labels, parts.join(" "), Some(work)),
     }
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use svode_runtime::lifecycle::ActiveWork;
     use svode_runtime::local::observation::{Observation, ServerState, WorkCounts};
@@ -233,7 +296,7 @@ mod tests {
         assert_eq!(std::fs::read_dir(&config).unwrap().count(), 1);
     }
 
-    fn running(counts: WorkSummary) -> ServerState {
+    pub(in crate::server::indicator) fn running(counts: WorkSummary) -> ServerState {
         ServerState::Running {
             generation: "private generation".into(),
             waiting_for_update: false,
@@ -251,6 +314,46 @@ mod tests {
     }
 
     #[test]
+    fn each_open_pins_commands_and_rows_without_pinning_future_dialogs() {
+        let root = tempfile::tempdir().unwrap();
+        let settings = root.path().join("settings.json");
+        let mut model = Menu::new(root.path().to_owned());
+        model.open();
+        assert_eq!(model.render().labels.open, EN.open);
+        std::fs::write(&settings, r#"{"appearance":{"language":"ru"}}"#).unwrap();
+        let current = labels(root.path());
+        assert_eq!(current.icon, RU.icon);
+        model.summary = MenuSummary::from_state(
+            &running(WorkSummary::Total { total: 4 }),
+            BootStart::NotStarted,
+        );
+        let view = model.render();
+        assert_eq!(view.labels.stop, EN.stop);
+        assert!(view.stop);
+        assert_eq!(view.rows[1], EN.running);
+        let Update::Dialog { id: None, prompt } = notice(current, current.open_failed) else {
+            panic!()
+        };
+        assert_eq!((prompt.title, prompt.ok), (RU.icon, RU.ok));
+        assert_eq!(prompt.message, RU.open_failed);
+        // Reopening must not require any change in the observed summary.
+        model.open();
+        let view = model.render();
+        assert_eq!(view.labels.settings, RU.settings);
+        assert_eq!(view.rows[1], RU.running);
+        std::fs::write(&settings, r#"{"appearance":{"language":"en"}}"#).unwrap();
+        model.summary = MenuSummary::from_state(&ServerState::Unknown, BootStart::Unknown);
+        let view = model.render();
+        assert_eq!(view.rows[1], RU.unknown);
+        assert!(view.retry && !view.stop);
+        assert_eq!(view.labels.retry, RU.retry);
+        model.open();
+        assert_eq!(model.render().labels.retry, EN.retry);
+        assert_eq!(model.render().rows[1], EN.unknown);
+        assert_eq!(prompt.ok, RU.ok);
+    }
+
+    #[test]
     fn presentation_never_offers_stop_without_a_target_or_invents_counts() {
         for state in [
             ServerState::Stopped,
@@ -259,16 +362,10 @@ mod tests {
             ServerState::Switching,
         ] {
             let model = MenuSummary::from_state(&state, BootStart::AfterLogin);
-            let Update::Menu {
-                rows,
-                retry,
-                stop,
-                reveal,
-            } = menu(&EN, &model, true)
-            else {
-                panic!()
-            };
-            assert!(reveal && !stop);
+            let MenuView {
+                rows, retry, stop, ..
+            } = menu(&EN, &model);
+            assert!(!stop);
             assert_eq!(retry, matches!(state, ServerState::Unknown));
             assert_eq!(rows.len(), 3);
             assert_eq!(rows[0], "Svode Server");
@@ -281,9 +378,7 @@ mod tests {
             other: 1,
         }));
         let summary = MenuSummary::from_state(&state, BootStart::NotStarted);
-        let Update::Menu { rows, stop, .. } = menu(&EN, &summary, false) else {
-            panic!()
-        };
+        let MenuView { rows, stop, .. } = menu(&EN, &summary);
         assert!(stop);
         assert!(
             rows[2].ends_with(" 2")
@@ -296,14 +391,10 @@ mod tests {
             &running(WorkSummary::Total { total: 4 }),
             BootStart::Unknown,
         );
-        let Update::Menu { rows, .. } = menu(&EN, &summary, false) else {
-            panic!()
-        };
+        let MenuView { rows, .. } = menu(&EN, &summary);
         assert_eq!(rows.len(), 5);
         assert!(rows[2].ends_with(" 4"));
-        let Update::Menu { rows, .. } = menu(&RU, &summary, false) else {
-            panic!()
-        };
+        let MenuView { rows, .. } = menu(&RU, &summary);
         assert_eq!(rows[0], "Сервер Svode");
         assert_eq!(rows[1], "Работает в фоне");
         assert_eq!(rows[2], "Всего в работе 4");
@@ -319,7 +410,13 @@ mod tests {
             confirmation: "secret-revision".into(),
             shutdown_fence: None,
         };
-        let Update::Confirm { work, .. } = confirmation(&EN, 1, &status, false) else {
+        let Update::Dialog {
+            prompt: Prompt {
+                work: Some(work), ..
+            },
+            ..
+        } = confirmation(&EN, 1, &status, false)
+        else {
             panic!()
         };
         assert_eq!(work, "No active work");
@@ -333,22 +430,30 @@ mod tests {
                 },
             })
             .collect();
-        let event = confirmation(&RU, 2, &status, true);
-        assert!(
-            !serde_json::to_string(&event)
-                .unwrap()
-                .contains("secret-revision")
-        );
-        let Update::Confirm {
-            id,
-            work,
+        let Update::Dialog {
+            id: Some(id),
+            prompt,
+        } = confirmation(&RU, 2, &status, true)
+        else {
+            panic!()
+        };
+        let wire = serde_json::to_value(&prompt).unwrap();
+        assert!(!wire.to_string().contains("secret-revision"));
+        assert_eq!(wire.as_object().unwrap().len(), 6);
+        assert_eq!(wire["ok"], RU.ok);
+        let Prompt {
+            work: Some(work),
             title,
             message,
-        } = event
+            cancel,
+            confirm,
+            ..
+        } = prompt
         else {
             panic!()
         };
         assert_eq!(id, 2);
+        assert_eq!((cancel, confirm), (RU.cancel, RU.confirm));
         assert_eq!(title, RU.question);
         assert!(message.starts_with(RU.changed));
         assert!(work.starts_with("• Агент actor"));

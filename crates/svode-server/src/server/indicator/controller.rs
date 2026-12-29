@@ -44,7 +44,7 @@ impl Confirmation {
             StopStep::Protected { .. } => labels.protected,
             StopStep::Unavailable => labels.unavailable,
         };
-        Update::Notice(message.into())
+        ui::notice(labels, message)
     }
 }
 
@@ -58,16 +58,17 @@ pub(super) async fn serve(
     let mut observer = ServerObserver::new(config.to_owned(), super::super::BUILD);
     let mut confirmation = Confirmation::default();
     let mut summary = MenuSummary::checking();
+    let mut icon = ui::labels(config).icon;
     let mut first = true;
     let mut reveal = expected.is_none();
     let mut explicit = true;
     loop {
         if explicit && !(first && reveal) {
-            updates.send(ui::menu(
-                ui::labels(config),
-                &MenuSummary::checking(),
+            updates.send(Update::Menu {
+                summary: MenuSummary::checking(),
+                icon: ui::labels(config).icon,
                 reveal,
-            ))?;
+            })?;
         }
         let state = if expected.is_some() || guard_installation_command().is_ok() {
             observer.refresh().await
@@ -87,7 +88,11 @@ pub(super) async fn serve(
             _ => {}
         }
         if first && reveal {
-            updates.send(ui::menu(ui::labels(config), &MenuSummary::checking(), true))?;
+            updates.send(Update::Menu {
+                summary: MenuSummary::checking(),
+                icon: ui::labels(config).icon,
+                reveal: true,
+            })?;
         }
         first = false;
         if let Some(dialog) = &confirmation.dialog
@@ -101,9 +106,15 @@ pub(super) async fn serve(
         } else {
             MenuSummary::from_state(&state, summary.login)
         };
-        if explicit || next != summary {
+        let next_icon = ui::labels(config).icon;
+        if explicit || next != summary || icon != next_icon {
             summary = next;
-            updates.send(ui::menu(ui::labels(config), &summary, false))?;
+            icon = next_icon;
+            updates.send(Update::Menu {
+                summary: summary.clone(),
+                icon,
+                reveal: false,
+            })?;
         }
         explicit = false;
         reveal = false;
@@ -142,7 +153,8 @@ pub(super) async fn serve(
                     #[cfg(not(target_os = "linux"))]
                     let opened = native::open_desktop(settings);
                     if opened.is_err() {
-                        updates.send(Update::Notice(ui::labels(config).open_failed.into()))?;
+                        let labels = ui::labels(config);
+                        updates.send(ui::notice(labels, labels.open_failed))?;
                     } else if expected.is_none() {
                         return Ok(());
                     }
@@ -160,14 +172,18 @@ mod tests {
     fn notices_use_the_dialog_language() {
         let mut dialog = Confirmation::default();
         for language in [&ui::EN, &ui::RU] {
-            assert_eq!(
-                dialog.show(language, StopStep::OutcomeUnknown, false),
-                Update::Notice(language.outcome_unknown.into())
-            );
-            assert_eq!(
-                dialog.show(language, StopStep::Stopped, false),
-                Update::Notice(language.stopped_notice.into())
-            );
+            for (step, text) in [
+                (StopStep::OutcomeUnknown, language.outcome_unknown),
+                (StopStep::Stopped, language.stopped_notice),
+            ] {
+                let Update::Dialog { id: None, prompt } = dialog.show(language, step, false) else {
+                    panic!()
+                };
+                assert_eq!(prompt.message, text);
+                assert_eq!(prompt.title, language.icon);
+                assert_eq!(prompt.ok, language.ok);
+                assert_eq!(prompt.work, None);
+            }
         }
     }
 }

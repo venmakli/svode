@@ -2,7 +2,7 @@
 //! is public on D-Bus. A private pipe carries the inventory to a GTK dialog.
 
 use super::Result;
-use super::ui::{Action, Labels, Update};
+use super::ui::{Action, Menu, Prompt, Update};
 use futures_util::StreamExt;
 use ksni::{Icon, MenuItem, Tray, TrayMethods, menu::StandardItem};
 use std::io::{self, Cursor};
@@ -67,24 +67,22 @@ fn icon() -> Result<Icon> {
 
 struct Indicator {
     actions: UnboundedSender<Action>,
-    labels: &'static Labels,
+    menu: Menu,
+    title: &'static str,
+    panel_restarted: std::cell::Cell<bool>,
     icon: Icon,
-    rows: Vec<String>,
-    retry: bool,
-    stop: bool,
     pending: bool,
     error: bool,
 }
 
 impl Indicator {
-    fn new(labels: &'static Labels, actions: UnboundedSender<Action>) -> Result<Self> {
+    fn new(menu: Menu, actions: UnboundedSender<Action>) -> Result<Self> {
         Ok(Self {
             actions,
-            labels,
+            title: menu.labels.icon,
+            menu,
+            panel_restarted: std::cell::Cell::new(false),
             icon: icon()?,
-            rows: vec![],
-            retry: false,
-            stop: false,
             pending: false,
             error: false,
         })
@@ -93,9 +91,9 @@ impl Indicator {
     fn command(&self, label: &str, action: Action) -> MenuItem<Self> {
         StandardItem {
             label: label.into(),
-            enabled: !self.pending && (action != Action::Stop || self.stop),
+            enabled: !self.pending && (action != Action::Stop || self.menu.summary.can_stop()),
             activate: Box::new(move |tray: &mut Self| {
-                if tray.pending || (action == Action::Stop && !tray.stop) {
+                if tray.pending || (action == Action::Stop && !tray.menu.summary.can_stop()) {
                     return;
                 }
                 tray.pending = action == Action::Stop;
@@ -116,7 +114,7 @@ impl Tray for Indicator {
     }
 
     fn title(&self) -> String {
-        self.labels.icon.into()
+        self.title.into()
     }
 
     fn tool_tip(&self) -> ksni::ToolTip {
@@ -130,7 +128,17 @@ impl Tray for Indicator {
         vec![self.icon.clone()]
     }
 
+    fn watcher_online(&self) {
+        // A new panel may ask for the cached tree before AboutToShow.
+        self.panel_restarted.set(true);
+        let _ = self.actions.send(Action::Refresh);
+    }
+
     fn menu_about_to_show(&mut self) {
+        // ksni rebuilds its D-Bus menu synchronously after this hook.
+        self.panel_restarted.set(false);
+        self.menu.open();
+        self.title = self.menu.labels.icon;
         let _ = self.actions.send(Action::Refresh);
     }
 
@@ -143,19 +151,20 @@ impl Tray for Indicator {
             }
             .into()
         };
-        let mut items: Vec<_> = self.rows.iter().map(|text| row(text)).collect();
+        let view = self.menu.render();
+        let mut items: Vec<_> = view.rows.iter().map(|text| row(text)).collect();
         if self.error {
-            items.push(row(self.labels.dialog_failed));
+            items.push(row(view.labels.dialog_failed));
         }
-        if self.retry {
-            items.push(self.command(self.labels.retry, Action::Refresh));
+        if view.retry {
+            items.push(self.command(view.labels.retry, Action::Refresh));
         }
         items.extend([
             MenuItem::Separator,
-            self.command(self.labels.open, Action::Open),
-            self.command(self.labels.settings, Action::Settings),
+            self.command(view.labels.open, Action::Open),
+            self.command(view.labels.settings, Action::Settings),
             MenuItem::Separator,
-            self.command(self.labels.stop, Action::Stop),
+            self.command(view.labels.stop, Action::Stop),
         ]);
         items
     }
@@ -211,16 +220,8 @@ pub(super) async fn open_desktop(settings: bool) -> Result<()> {
     Ok(())
 }
 
-async fn dialog(
-    labels: &Labels,
-    title: String,
-    message: String,
-    work: Option<String>,
-) -> io::Result<bool> {
-    let mut bytes = serde_json::to_vec(&serde_json::json!({
-        "title": title, "message": message, "work": work,
-        "cancel": labels.cancel, "confirm": labels.confirm, "ok": labels.ok,
-    }))?;
+async fn dialog(prompt: Prompt) -> io::Result<bool> {
+    let mut bytes = serde_json::to_vec(&prompt)?;
     bytes.push(b'\n');
     let mut child = desktop_command(DIALOG)?
         .stdin(Stdio::piped())
@@ -239,20 +240,22 @@ async fn dialog(
 }
 
 pub(super) async fn run(
-    labels: &'static Labels,
+    menu: Menu,
     actions: UnboundedSender<Action>,
     mut updates: UnboundedReceiver<Update>,
 ) -> Result<()> {
-    let tray = Indicator::new(labels, actions.clone())?.spawn().await?;
+    let tray = Indicator::new(menu, actions.clone())?.spawn().await?;
     let mut dialogs = JoinSet::new();
     loop {
         tokio::select! {
             update = updates.recv() => match update {
-                Some(Update::Menu { rows, retry, stop, .. }) => {
+                Some(Update::Menu { summary, icon, reveal }) => {
                     if tray.update(|item| {
-                        item.rows = rows;
-                        item.retry = retry;
-                        item.stop = stop;
+                        item.menu.summary = summary;
+                        item.title = icon;
+                        if item.panel_restarted.replace(false) || reveal {
+                            item.menu.open();
+                        }
                     }).await.is_none() {
                         break;
                     }
@@ -261,12 +264,9 @@ pub(super) async fn run(
                     dialogs.shutdown().await;
                     tray.update(|item| item.pending = false).await;
                 }
-                Some(Update::Confirm { id, title, message, work }) => {
-                    dialogs.spawn(async move { (Some(id), dialog(labels, title, message, Some(work)).await) });
-                }
-                Some(Update::Notice(message)) => {
+                Some(Update::Dialog { id, prompt }) => {
                     tray.update(|item| item.pending = true).await;
-                    dialogs.spawn(async move { (None, dialog(labels, labels.icon.into(), message, None).await) });
+                    dialogs.spawn(async move { (id, dialog(prompt).await) });
                 }
                 None => break,
             },
@@ -307,9 +307,51 @@ mod tests {
     }
 
     #[test]
+    fn about_to_show_replaces_cached_rows_and_commands_together() {
+        use super::super::ui::{EN, RU};
+        let root = tempfile::tempdir().unwrap();
+        let (actions, mut inbox) = unbounded_channel();
+        let mut tray = Indicator::new(Menu::new(root.path().to_owned()), actions).unwrap();
+        let strings = |tray: &Indicator| {
+            tray.menu()
+                .into_iter()
+                .filter_map(|item| match item {
+                    MenuItem::Standard(item) => Some(item.label),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+        let first = strings(&tray);
+        assert_eq!(first[0], EN.icon);
+        std::fs::write(
+            root.path().join("settings.json"),
+            r#"{"appearance":{"language":"ru"}}"#,
+        )
+        .unwrap();
+        assert_eq!(first, strings(&tray));
+        tray.watcher_online();
+        assert_eq!(inbox.try_recv().unwrap(), Action::Refresh);
+        tray.menu_about_to_show();
+        tray.error = true;
+        assert_eq!(tray.tool_tip().title, RU.icon);
+        assert_eq!(
+            strings(&tray),
+            [
+                RU.icon,
+                RU.checking,
+                RU.dialog_failed,
+                RU.open,
+                RU.settings,
+                RU.stop
+            ]
+        );
+    }
+
+    #[test]
     fn tray_opens_the_menu_and_only_requests_stop_once_for_an_available_target() {
         let (actions, mut inbox) = unbounded_channel();
-        let mut tray = Indicator::new(&super::super::ui::EN, actions).unwrap();
+        let root = tempfile::tempdir().unwrap();
+        let mut tray = Indicator::new(Menu::new(root.path().to_owned()), actions).unwrap();
         tray.menu_about_to_show();
         assert_eq!(inbox.try_recv().unwrap(), Action::Refresh);
         let stop = |tray: &Indicator| match tray.menu().pop().unwrap() {
@@ -319,7 +361,12 @@ mod tests {
         assert!(!stop(&tray).enabled);
         (stop(&tray).activate)(&mut tray);
         assert!(inbox.try_recv().is_err());
-        tray.stop = true;
+        tray.menu.summary = svode_runtime::local::observation::menu::MenuSummary::from_state(
+            &super::super::ui::tests::running(
+                svode_runtime::local::observation::WorkSummary::Total { total: 1 },
+            ),
+            svode_runtime::lifecycle::BootStart::NotStarted,
+        );
         let item = stop(&tray);
         assert!(item.enabled);
         (item.activate)(&mut tray);

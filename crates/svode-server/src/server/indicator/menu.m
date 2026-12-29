@@ -2,7 +2,7 @@
 // display values, never a server connection or a Stop confirmation token.
 #import <AppKit/AppKit.h>
 
-typedef const char *(*Poll)(void *);
+typedef const char *(*Poll)(void *, bool);
 typedef void (*Action)(void *, int32_t, uint64_t);
 enum { Refresh = 1, Open, Settings, Stop, Cancel, Confirm };
 
@@ -47,7 +47,7 @@ static NSImage *svodeIcon(NSString *name) {
 @property Poll poll;
 @property Action send;
 @property BOOL resident, tracking, closing, pending;
-@property (strong) NSDictionary *labels;
+@property (strong) NSMenuItem *openItem, *settings;
 @property (strong) NSMenu *menu;
 @property (strong) NSMenuItem *stop, *retry;
 @property (strong) NSStatusItem *item;
@@ -56,29 +56,31 @@ static NSImage *svodeIcon(NSString *name) {
 
 @implementation SvodeMenu
 
-- (NSMenuItem *)add:(NSString *)key command:(NSInteger)command {
-    NSMenuItem *item = [self.menu addItemWithTitle:self.labels[key] action:@selector(choose:) keyEquivalent:@""];
+- (NSMenuItem *)add:(NSString *)title command:(NSInteger)command {
+    NSMenuItem *item = [self.menu addItemWithTitle:title action:@selector(choose:) keyEquivalent:@""];
     item.target = self;
     item.tag = command;
     return item;
 }
 
 - (void)start {
-    self.menu = [[NSMenu alloc] initWithTitle:self.labels[@"icon"]];
+    NSDictionary *initial = decode(self.poll(self.context, true));
+    NSDictionary *labels = initial[@"Menu"][@"labels"];
+    self.menu = [[NSMenu alloc] initWithTitle:labels[@"icon"]];
     self.menu.autoenablesItems = NO;
     self.menu.delegate = self;
-    self.retry = [self add:@"retry" command:Refresh];
+    self.retry = [self add:labels[@"retry"] command:Refresh];
     self.retry.hidden = YES;
     [self.menu addItem:NSMenuItem.separatorItem];
-    [self add:@"open" command:Open];
-    [self add:@"settings" command:Settings];
+    self.openItem = [self add:labels[@"open"] command:Open];
+    self.settings = [self add:labels[@"settings"] command:Settings];
     [self.menu addItem:NSMenuItem.separatorItem];
-    self.stop = [self add:@"stop" command:Stop];
+    self.stop = [self add:labels[@"stop"] command:Stop];
     self.stop.enabled = NO;
     if (self.resident) {
         self.item = [NSStatusBar.systemStatusBar statusItemWithLength:NSSquareStatusItemLength];
         NSStatusBarButton *button = self.item.button;
-        NSString *name = self.labels[@"icon"];
+        NSString *name = labels[@"icon"];
         button.image = svodeIcon(name);
         button.toolTip = name;
         button.accessibilityLabel = name;
@@ -90,6 +92,10 @@ static NSImage *svodeIcon(NSString *name) {
 
 - (void)wake:(NSNotification *)notification {
     self.send(self.context, Refresh, 0);
+}
+
+- (void)menuNeedsUpdate:(NSMenu *)menu {
+    if (!self.tracking) [self display:decode(self.poll(self.context, true))];
 }
 
 - (void)menuWillOpen:(NSMenu *)menu {
@@ -115,7 +121,23 @@ static NSImage *svodeIcon(NSString *name) {
     if (!chosen && !self.resident) [self finish];
 }
 
-- (void)display:(NSDictionary *)model {
+- (void)display:(NSDictionary *)event {
+    NSDictionary *model = event[@"Menu"];
+    NSDictionary *labels = model[@"labels"];
+    if (!self.tracking) {
+        self.menu.title = labels[@"icon"];
+        self.openItem.title = labels[@"open"];
+        self.settings.title = labels[@"settings"];
+        self.retry.title = labels[@"retry"];
+        self.stop.title = labels[@"stop"];
+    }
+    NSStatusBarButton *button = self.item.button;
+    NSString *name = event[@"icon"];
+    if (button && ![button.toolTip isEqual:name]) {
+        button.toolTip = name;
+        button.accessibilityLabel = name;
+        button.image.accessibilityDescription = name;
+    }
     NSArray *rows = model[@"rows"];
     // Keep the command items and any keyboard selection stable while tracking.
     NSInteger count = [self.menu indexOfItem:self.retry];
@@ -130,7 +152,7 @@ static NSImage *svodeIcon(NSString *name) {
     }
     self.retry.hidden = ![model[@"retry"] boolValue];
     self.stop.enabled = [model[@"stop"] boolValue] && !self.pending;
-    if ([model[@"reveal"] boolValue])
+    if ([event[@"reveal"] boolValue])
         [self performSelector:@selector(reveal) withObject:nil afterDelay:0];
 }
 
@@ -155,16 +177,17 @@ static NSImage *svodeIcon(NSString *name) {
 
 - (void)dialog:(NSDictionary *)model {
     if (self.closing) return;
-    NSDictionary *stop = model[@"Confirm"];
+    NSDictionary *prompt = model[@"prompt"];
+    BOOL stop = model[@"id"] != NSNull.null;
     NSAlert *alert = [[NSAlert alloc] init];
     self.alert = alert;
-    alert.messageText = stop ? stop[@"title"] : self.labels[@"icon"];
-    alert.informativeText = stop ? stop[@"message"] : model[@"Notice"];
-    [alert addButtonWithTitle:self.labels[stop ? @"cancel" : @"ok"]].keyEquivalent = @"\r";
+    alert.messageText = prompt[@"title"];
+    alert.informativeText = prompt[@"message"];
+    [alert addButtonWithTitle:prompt[stop ? @"cancel" : @"ok"]].keyEquivalent = @"\r";
     if (stop) {
         alert.alertStyle = NSAlertStyleWarning;
-        alert.accessoryView = [self inventory:stop[@"work"]];
-        NSButton *accept = [alert addButtonWithTitle:self.labels[@"confirm"]];
+        alert.accessoryView = [self inventory:prompt[@"work"]];
+        NSButton *accept = [alert addButtonWithTitle:prompt[@"confirm"]];
         accept.keyEquivalent = @"";
         if (@available(macOS 11.0, *)) accept.hasDestructiveAction = YES;
     }
@@ -185,7 +208,7 @@ static NSImage *svodeIcon(NSString *name) {
     if (self.closing || response == NSModalResponseAbort) return;
     if (stop) {
         self.pending = response == NSAlertSecondButtonReturn;
-        self.send(self.context, self.pending ? Confirm : Cancel, [stop[@"id"] unsignedLongLongValue]);
+        self.send(self.context, self.pending ? Confirm : Cancel, [model[@"id"] unsignedLongLongValue]);
     }
     if (!self.resident && !self.pending) [self finish];
 }
@@ -204,7 +227,7 @@ static NSImage *svodeIcon(NSString *name) {
 - (void)tick:(NSTimer *)timer {
     if (self.closing) return;
     for (;;) {
-        const char *text = self.poll(self.context);
+        const char *text = self.poll(self.context, false);
         if (!text) { [self finish]; return; }
         if (!*text) return;
         id event = decode(text);
@@ -214,7 +237,7 @@ static NSImage *svodeIcon(NSString *name) {
             self.pending = NO;
             return;
         } else if (event[@"Menu"]) {
-            [self display:event[@"Menu"]];
+            [self display:event];
         } else {
             [self.menu cancelTrackingWithoutAnimation];
             // Run outside this timer callback so an owner change or EOF can
@@ -226,14 +249,13 @@ static NSImage *svodeIcon(NSString *name) {
 }
 @end
 
-void svode_menu_run(void *ctx, bool resident, const char *labels, Poll poll, Action send) {
+void svode_menu_run(void *ctx, bool resident, Poll poll, Action send) {
     @autoreleasepool {
         [NSApplication sharedApplication];
         [NSApp setActivationPolicy:NSApplicationActivationPolicyAccessory];
         SvodeMenu *host = [SvodeMenu new];
         host.context = ctx;
         host.resident = resident;
-        host.labels = decode(labels);
         host.poll = poll;
         host.send = send;
         [host start];
