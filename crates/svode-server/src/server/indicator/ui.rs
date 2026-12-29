@@ -1,7 +1,7 @@
 //! Text and commands shared by the native server indicators. Only the
 //! confirmation, never a tooltip/status row, receives the full inventory.
 
-use super::native;
+use std::path::Path;
 use svode_protocol::RequestAddress;
 use svode_runtime::lifecycle::{BootStart, LifecycleStatus, RuntimeMode, Work};
 use svode_runtime::local::observation::WorkSummary;
@@ -35,62 +35,32 @@ pub(super) enum Update {
     Notice(String),
 }
 
-pub(super) fn tr(en: &'static str, ru: &'static str) -> &'static str {
-    static RU: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    if *RU.get_or_init(native::russian) {
-        ru
+include!(concat!(env!("OUT_DIR"), "/indicator.rs"));
+
+pub(super) fn labels(config: &Path) -> &'static Labels {
+    use svode_core::variables::files;
+    if files::check_pending(config).is_ok()
+        && let Ok(settings) = files::read(&config.join("settings.json"), false)
+        && settings["appearance"]["language"].as_str() == Some("ru")
+    {
+        &RU
     } else {
-        en
+        &EN
     }
 }
 
-#[derive(serde::Serialize)]
-pub(super) struct Labels {
-    pub icon: &'static str,
-    pub open: &'static str,
-    pub settings: &'static str,
-    pub stop: &'static str,
-    pub cancel: &'static str,
-    pub confirm: &'static str,
-    pub retry: &'static str,
-    pub close: &'static str,
-    pub ok: &'static str,
-}
-
-impl Default for Labels {
-    fn default() -> Self {
-        Self {
-            icon: tr("Svode Server", "Сервер Svode"),
-            open: tr("Open Svode", "Открыть Svode"),
-            settings: tr("Server Settings…", "Настройки сервера…"),
-            stop: tr("Stop Server…", "Остановить сервер…"),
-            cancel: tr("Cancel", "Отмена"),
-            confirm: tr("Stop Server", "Остановить сервер"),
-            retry: tr("Check Again", "Проверить снова"),
-            close: tr("Close", "Закрыть"),
-            ok: tr("OK", "ОК"),
-        }
-    }
-}
-
-pub(super) fn menu(summary: &MenuSummary, reveal: bool) -> Update {
-    let mut rows = vec!["Svode Server".to_string()];
+pub(super) fn menu(labels: &Labels, summary: &MenuSummary, reveal: bool) -> Update {
+    let mut rows = vec![labels.icon.to_string()];
     rows.push(
         match summary.phase {
-            Phase::Checking => tr("Checking…", "Проверяем…"),
-            Phase::Unknown => tr("Status unknown", "Состояние неизвестно"),
-            Phase::Stopped => tr("Stopped", "Остановлен"),
-            Phase::Unsupported => tr(
-                "This version does not report status",
-                "Эта версия не передаёт состояние",
-            ),
-            Phase::Switching => tr("Updating…", "Идёт обновление"),
-            Phase::WaitingForWork => tr(
-                "Update waiting for work to finish",
-                "Обновление ждёт завершения работы",
-            ),
-            Phase::Stopping => tr("Stopping…", "Останавливается"),
-            Phase::Running => tr("Running in the background", "Работает в фоне"),
+            Phase::Checking => labels.checking,
+            Phase::Unknown => labels.unknown,
+            Phase::Stopped => labels.stopped,
+            Phase::Unsupported => labels.unsupported,
+            Phase::Switching => labels.switching,
+            Phase::WaitingForWork => labels.waiting,
+            Phase::Stopping => labels.stopping,
+            Phase::Running => labels.running,
         }
         .into(),
     );
@@ -99,64 +69,46 @@ pub(super) fn menu(summary: &MenuSummary, reveal: bool) -> Update {
         match &running.work {
             WorkSummary::Detailed(counts) => {
                 for (title, count) in [
-                    (tr("Agents", "Агенты"), counts.agents),
-                    (tr("Routines", "Рутины"), counts.routines),
-                    (tr("Terminals", "Терминалы"), counts.terminals),
-                    (tr("Other operations", "Другие операции"), counts.other),
+                    (labels.agents, counts.agents),
+                    (labels.routines, counts.routines),
+                    (labels.terminals, counts.terminals),
+                    (labels.other, counts.other),
                 ] {
-                    rows.push(format!("{title} {count}"));
+                    rows.push(title.replace("{count}", &count.to_string()));
                 }
             }
             WorkSummary::Total { total } => {
-                rows.push(format!("{} {total}", tr("Active work", "Всего в работе")))
+                rows.push(labels.active.replace("{count}", &total.to_string()))
             }
         }
         rows.push(
             match running.mode {
-                RuntimeMode::OnDemand => tr("On demand", "По требованию"),
-                RuntimeMode::Permanent => tr("Persistent service", "Постоянная служба"),
+                RuntimeMode::OnDemand => labels.on_demand,
+                RuntimeMode::Permanent => labels.permanent,
             }
             .into(),
         );
         if summary.phase != Phase::Stopping {
             match running.reason {
-                Reason::Connections => {
-                    rows.push(tr("Clients connected", "Есть подключения").into())
-                }
-                Reason::IdleExit => rows.push(
-                    tr(
-                        "Idle, will exit automatically",
-                        "Нет работы, завершится автоматически",
-                    )
-                    .into(),
-                ),
+                Reason::Connections => rows.push(labels.connected.into()),
+                Reason::IdleExit => rows.push(labels.idle.into()),
                 Reason::Work | Reason::Permanent | Reason::Finishing => {}
             }
             if running.reading {
-                rows.push(tr("Finishing a read", "Завершается чтение").into());
+                rows.push(labels.reading.into());
             }
             if running.recovery {
-                rows.push(
-                    tr(
-                        "Recovery protection active",
-                        "Действует защита восстановления",
-                    )
-                    .into(),
-                );
+                rows.push(labels.recovery.into());
             }
         }
     }
     if summary.phase != Phase::Checking {
         rows.push(
             match summary.login {
-                BootStart::AfterLogin => tr("Starts at login", "Запускается при входе"),
-                BootStart::NotStarted => tr("Does not start at login", "Не запускается при входе"),
-                BootStart::WithoutLogin if cfg!(target_os = "linux") => {
-                    tr("Starts without login", "Запускается без входа пользователя")
-                }
-                BootStart::WithoutLogin | BootStart::Unknown => {
-                    tr("Login launch unconfirmed", "Автозапуск не подтверждён")
-                }
+                BootStart::AfterLogin => labels.login,
+                BootStart::NotStarted => labels.no_login,
+                BootStart::WithoutLogin if cfg!(target_os = "linux") => labels.without_login,
+                BootStart::WithoutLogin | BootStart::Unknown => labels.unconfirmed,
             }
             .into(),
         );
@@ -173,7 +125,7 @@ fn line(value: &str) -> String {
     value.replace(char::is_control, " ")
 }
 
-fn inventory_entry(work: &Work) -> String {
+fn inventory_entry(labels: &Labels, work: &Work) -> String {
     match work {
         Work::AgentTurn {
             agent,
@@ -182,7 +134,7 @@ fn inventory_entry(work: &Work) -> String {
         } => {
             let mut item = format!(
                 "• {} {}\n{}",
-                tr("Agent", "Агент"),
+                labels.agent,
                 line(agent),
                 line(&cwd.to_string_lossy())
             );
@@ -194,7 +146,7 @@ fn inventory_entry(work: &Work) -> String {
         }
         Work::Operation { operation, address } => {
             let target = match address {
-                RequestAddress::Host => tr("This computer", "Этот компьютер").into(),
+                RequestAddress::Host => labels.computer.into(),
                 RequestAddress::Project { project }
                 | RequestAddress::Space {
                     project,
@@ -210,45 +162,34 @@ fn inventory_entry(work: &Work) -> String {
     }
 }
 
-pub(super) fn confirmation(id: u64, status: &LifecycleStatus, changed: bool) -> Update {
+pub(super) fn confirmation(
+    labels: &Labels,
+    id: u64,
+    status: &LifecycleStatus,
+    changed: bool,
+) -> Update {
     let mut parts = Vec::new();
     if changed {
-        parts.push(tr(
-            "The work list changed. Review it again.",
-            "Список изменился. Проверьте его ещё раз.",
-        ));
+        parts.push(labels.changed);
     }
-    parts.push(tr(
-        "Stopping the server on this computer disconnects clients and interrupts the work below.",
-        "Остановка сервера на этом компьютере отключит клиентов и прервёт работу из списка.",
-    ));
+    parts.push(labels.warning);
     parts.push(match status.guarantees.mode {
-        RuntimeMode::Permanent => tr(
-            "The service setting will be kept.",
-            "Настройка службы сохранится.",
-        ),
-        RuntimeMode::OnDemand => tr(
-            "Opening a client can start the server again.",
-            "При следующем открытии клиента сервер может запуститься снова.",
-        ),
+        RuntimeMode::Permanent => labels.keep_service,
+        RuntimeMode::OnDemand => labels.restart,
     });
     let work = if status.work.is_empty() {
-        tr("No active work", "Нет активной работы").to_string()
+        labels.empty.to_string()
     } else {
         status
             .work
             .iter()
-            .map(|item| inventory_entry(&item.work))
+            .map(|item| inventory_entry(labels, &item.work))
             .collect::<Vec<_>>()
             .join("\n\n")
     };
     Update::Confirm {
         id,
-        title: tr(
-            "Stop server on this computer?",
-            "Остановить сервер на этом компьютере?",
-        )
-        .into(),
+        title: labels.question.into(),
         message: parts.join(" "),
         work,
     }
@@ -259,6 +200,38 @@ mod tests {
     use super::*;
     use svode_runtime::lifecycle::ActiveWork;
     use svode_runtime::local::observation::{Observation, ServerState, WorkCounts};
+
+    #[test]
+    fn saved_language_is_read_only_and_recovers_on_the_next_read() {
+        let root = tempfile::tempdir().unwrap();
+        let config = root.path().join("device");
+        let path = config.join("settings.json");
+        assert_eq!(labels(&config).icon, "Svode Server");
+        assert!(!config.exists());
+        std::fs::create_dir(&config).unwrap();
+        assert_eq!(labels(&config).icon, EN.icon);
+        assert!(!path.exists());
+        for (data, expected) in [
+            (r#"{"appearance":{"language":"ru","theme":2}}"#, &RU),
+            (r#"{"appearance":{"language":"en"}}"#, &EN),
+            (r#"{"appearance":{"language":"ru-RU"}}"#, &EN),
+            (r#"{"appearance":{"language":false}}"#, &EN),
+            (r#"{"appearance":{}}"#, &EN),
+            (r#"{"appearance":1}"#, &EN),
+            ("{", &EN),
+            (r#"{"appearance":{"language":"ru"}}"#, &RU),
+        ] {
+            std::fs::write(&path, data).unwrap();
+            assert!(std::ptr::eq(labels(&config), expected));
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), data);
+        }
+        let marker = config.join(svode_core::variables::files::PENDING_FILE);
+        std::fs::write(&marker, "").unwrap();
+        assert_eq!(labels(&config).icon, EN.icon);
+        std::fs::remove_file(marker).unwrap();
+        assert_eq!(labels(&config).icon, "Сервер Svode");
+        assert_eq!(std::fs::read_dir(&config).unwrap().count(), 1);
+    }
 
     fn running(counts: WorkSummary) -> ServerState {
         ServerState::Running {
@@ -291,7 +264,7 @@ mod tests {
                 retry,
                 stop,
                 reveal,
-            } = menu(&model, true)
+            } = menu(&EN, &model, true)
             else {
                 panic!()
             };
@@ -299,7 +272,7 @@ mod tests {
             assert_eq!(retry, matches!(state, ServerState::Unknown));
             assert_eq!(rows.len(), 3);
             assert_eq!(rows[0], "Svode Server");
-            assert_eq!(rows[2], tr("Starts at login", "Запускается при входе"));
+            assert_eq!(rows[2], "Starts at login");
         }
         let state = running(WorkSummary::Detailed(WorkCounts {
             agents: 2,
@@ -308,7 +281,7 @@ mod tests {
             other: 1,
         }));
         let summary = MenuSummary::from_state(&state, BootStart::NotStarted);
-        let Update::Menu { rows, stop, .. } = menu(&summary, false) else {
+        let Update::Menu { rows, stop, .. } = menu(&EN, &summary, false) else {
             panic!()
         };
         assert!(stop);
@@ -323,11 +296,17 @@ mod tests {
             &running(WorkSummary::Total { total: 4 }),
             BootStart::Unknown,
         );
-        let Update::Menu { rows, .. } = menu(&summary, false) else {
+        let Update::Menu { rows, .. } = menu(&EN, &summary, false) else {
             panic!()
         };
         assert_eq!(rows.len(), 5);
         assert!(rows[2].ends_with(" 4"));
+        let Update::Menu { rows, .. } = menu(&RU, &summary, false) else {
+            panic!()
+        };
+        assert_eq!(rows[0], "Сервер Svode");
+        assert_eq!(rows[1], "Работает в фоне");
+        assert_eq!(rows[2], "Всего в работе 4");
     }
 
     #[test]
@@ -340,10 +319,10 @@ mod tests {
             confirmation: "secret-revision".into(),
             shutdown_fence: None,
         };
-        let Update::Confirm { work, .. } = confirmation(1, &status, false) else {
+        let Update::Confirm { work, .. } = confirmation(&EN, 1, &status, false) else {
             panic!()
         };
-        assert_eq!(work, tr("No active work", "Нет активной работы"));
+        assert_eq!(work, "No active work");
         status.work = (0..1000)
             .map(|id| ActiveWork {
                 id,
@@ -354,16 +333,25 @@ mod tests {
                 },
             })
             .collect();
-        let event = confirmation(2, &status, true);
+        let event = confirmation(&RU, 2, &status, true);
         assert!(
             !serde_json::to_string(&event)
                 .unwrap()
                 .contains("secret-revision")
         );
-        let Update::Confirm { id, work, .. } = event else {
+        let Update::Confirm {
+            id,
+            work,
+            title,
+            message,
+        } = event
+        else {
             panic!()
         };
         assert_eq!(id, 2);
+        assert_eq!(title, RU.question);
+        assert!(message.starts_with(RU.changed));
+        assert!(work.starts_with("• Агент actor"));
         assert_eq!(work.matches("• ").count(), 1000);
         assert!(work.ends_with("/project/999 line"));
     }

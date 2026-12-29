@@ -11,7 +11,6 @@ use std::sync::mpsc::{Receiver, TryRecvError};
 use tokio::sync::mpsc::UnboundedSender;
 use windows_sys::Win32::{
     Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM},
-    Globalization::GetUserDefaultUILanguage,
     Graphics::Gdi::{COLOR_BTNFACE, CreateFontIndirectW, DeleteObject, HFONT},
     System::LibraryLoader::GetModuleHandleW,
     UI::{
@@ -31,11 +30,6 @@ const RETRY: usize = 13;
 const CONFIRM: i32 = 14;
 const KEY_SELECT: u32 = NIN_SELECT | NINF_KEY;
 const CLASS: *const u16 = w!("Svode.Server.Indicator");
-
-pub(super) fn russian() -> bool {
-    // SAFETY: this reads the current user's UI language, with no pointer inputs.
-    unsafe { GetUserDefaultUILanguage() & 0x3ff == 0x19 }
-}
 
 pub(super) fn open_desktop(settings: bool) -> Result<()> {
     let path = svode_install::windows_installed::registered_desktop_executable()?;
@@ -65,7 +59,7 @@ struct Indicator {
     icon: Option<NOTIFYICONDATAW>,
     taskbar_created: u32,
     icon_present: Cell<bool>,
-    labels: Labels,
+    labels: &'static Labels,
     actions: UnboundedSender<Action>,
     updates: Receiver<Update>,
     menu: RefCell<Option<Update>>,
@@ -449,11 +443,11 @@ unsafe extern "system" fn procedure(
 }
 
 pub(super) fn run(
+    labels: &'static Labels,
     resident: bool,
     actions: UnboundedSender<Action>,
     updates: Receiver<Update>,
 ) -> Result<()> {
-    let labels = Labels::default();
     // SAFETY: HWND, class name, callback and icon all live on this thread
     // through the message loop. The hidden top-level tool window receives
     // TaskbarCreated after Explorer restarts but never gains a taskbar button.

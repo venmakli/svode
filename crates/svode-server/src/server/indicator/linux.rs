@@ -2,7 +2,7 @@
 //! is public on D-Bus. A private pipe carries the inventory to a GTK dialog.
 
 use super::Result;
-use super::ui::{Action, Labels, Update, tr};
+use super::ui::{Action, Labels, Update};
 use futures_util::StreamExt;
 use ksni::{Icon, MenuItem, Tray, TrayMethods, menu::StandardItem};
 use std::io::{self, Cursor};
@@ -44,13 +44,6 @@ pub(super) async fn wait_for_tray() -> bool {
     false
 }
 
-pub(super) fn russian() -> bool {
-    ["LC_ALL", "LC_MESSAGES", "LANG"]
-        .into_iter()
-        .find_map(|key| std::env::var(key).ok().filter(|value| !value.is_empty()))
-        .is_some_and(|locale| locale.split(['_', '.', '@']).next() == Some("ru"))
-}
-
 fn icon() -> Result<Icon> {
     let png = include_bytes!("../../../../../apps/desktop/src-tauri/icons/32x32.png");
     let mut reader = png::Decoder::new(Cursor::new(png)).read_info()?;
@@ -74,7 +67,7 @@ fn icon() -> Result<Icon> {
 
 struct Indicator {
     actions: UnboundedSender<Action>,
-    labels: Labels,
+    labels: &'static Labels,
     icon: Icon,
     rows: Vec<String>,
     retry: bool,
@@ -84,10 +77,10 @@ struct Indicator {
 }
 
 impl Indicator {
-    fn new(actions: UnboundedSender<Action>) -> Result<Self> {
+    fn new(labels: &'static Labels, actions: UnboundedSender<Action>) -> Result<Self> {
         Ok(Self {
             actions,
-            labels: Labels::default(),
+            labels,
             icon: icon()?,
             rows: vec![],
             retry: false,
@@ -152,10 +145,7 @@ impl Tray for Indicator {
         };
         let mut items: Vec<_> = self.rows.iter().map(|text| row(text)).collect();
         if self.error {
-            items.push(row(tr(
-                "Could not display the dialog",
-                "Не удалось показать диалог",
-            )));
+            items.push(row(self.labels.dialog_failed));
         }
         if self.retry {
             items.push(self.command(self.labels.retry, Action::Refresh));
@@ -221,8 +211,12 @@ pub(super) async fn open_desktop(settings: bool) -> Result<()> {
     Ok(())
 }
 
-async fn dialog(title: String, message: String, work: Option<String>) -> io::Result<bool> {
-    let labels = Labels::default();
+async fn dialog(
+    labels: &Labels,
+    title: String,
+    message: String,
+    work: Option<String>,
+) -> io::Result<bool> {
     let mut bytes = serde_json::to_vec(&serde_json::json!({
         "title": title, "message": message, "work": work,
         "cancel": labels.cancel, "confirm": labels.confirm, "ok": labels.ok,
@@ -245,10 +239,11 @@ async fn dialog(title: String, message: String, work: Option<String>) -> io::Res
 }
 
 pub(super) async fn run(
+    labels: &'static Labels,
     actions: UnboundedSender<Action>,
     mut updates: UnboundedReceiver<Update>,
 ) -> Result<()> {
-    let tray = Indicator::new(actions.clone())?.spawn().await?;
+    let tray = Indicator::new(labels, actions.clone())?.spawn().await?;
     let mut dialogs = JoinSet::new();
     loop {
         tokio::select! {
@@ -267,11 +262,11 @@ pub(super) async fn run(
                     tray.update(|item| item.pending = false).await;
                 }
                 Some(Update::Confirm { id, title, message, work }) => {
-                    dialogs.spawn(async move { (Some(id), dialog(title, message, Some(work)).await) });
+                    dialogs.spawn(async move { (Some(id), dialog(labels, title, message, Some(work)).await) });
                 }
                 Some(Update::Notice(message)) => {
                     tray.update(|item| item.pending = true).await;
-                    dialogs.spawn(async move { (None, dialog(Labels::default().icon.into(), message, None).await) });
+                    dialogs.spawn(async move { (None, dialog(labels, labels.icon.into(), message, None).await) });
                 }
                 None => break,
             },
@@ -314,7 +309,7 @@ mod tests {
     #[test]
     fn tray_opens_the_menu_and_only_requests_stop_once_for_an_available_target() {
         let (actions, mut inbox) = unbounded_channel();
-        let mut tray = Indicator::new(actions).unwrap();
+        let mut tray = Indicator::new(&super::super::ui::EN, actions).unwrap();
         tray.menu_about_to_show();
         assert_eq!(inbox.try_recv().unwrap(), Action::Refresh);
         let stop = |tray: &Indicator| match tray.menu().pop().unwrap() {

@@ -10,7 +10,6 @@ use std::sync::mpsc::{Receiver, TryRecvError};
 use tokio::sync::mpsc::UnboundedSender;
 
 unsafe extern "C" {
-    fn svode_menu_russian() -> bool;
     fn svode_menu_run(
         ctx: *mut c_void,
         resident: bool,
@@ -18,11 +17,6 @@ unsafe extern "C" {
         poll: unsafe extern "C" fn(*mut c_void) -> *const c_char,
         action: unsafe extern "C" fn(*mut c_void, i32, u64),
     );
-}
-
-pub(super) fn russian() -> bool {
-    // SAFETY: reads Foundation locale inside its own autorelease pool.
-    unsafe { svode_menu_russian() }
 }
 
 struct Bridge {
@@ -67,11 +61,12 @@ unsafe extern "C" fn action(ctx: *mut c_void, command: i32, id: u64) {
 }
 
 pub(super) fn run(
+    labels: &'static Labels,
     resident: bool,
     actions: UnboundedSender<Action>,
     updates: Receiver<Update>,
 ) -> Result<()> {
-    let labels = CString::new(serde_json::to_vec(&Labels::default())?)?;
+    let labels = CString::new(serde_json::to_vec(labels)?)?;
     let mut bridge = Bridge {
         actions,
         updates,

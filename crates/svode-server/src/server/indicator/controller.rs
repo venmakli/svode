@@ -1,7 +1,7 @@
 //! Single serialized owner of observer requests. No native callback waits for
 //! an observation, talks to a server, or keeps the confirmation token.
 
-use super::ui::{self, Action, Update, tr};
+use super::ui::{self, Action, Labels, Update};
 use super::{Result, SHOW, guard_installation_command, native};
 use std::io::{self, Write};
 use std::path::Path;
@@ -28,33 +28,21 @@ impl Confirmation {
         self.dialog.take()
     }
 
-    fn show(&mut self, next: StopStep, changed: bool) -> Update {
+    fn show(&mut self, labels: &Labels, next: StopStep, changed: bool) -> Update {
         self.dialog = None;
         let message = match next {
             StopStep::Confirm(dialog) => {
                 self.id += 1;
-                let update = ui::confirmation(self.id, dialog.status(), changed);
+                let update = ui::confirmation(labels, self.id, dialog.status(), changed);
                 self.dialog = Some(dialog);
                 return update;
             }
-            StopStep::Replaced => tr(
-                "The server changed. Check its current work before stopping.",
-                "Экземпляр сервера сменился. Перед остановкой проверьте его работу.",
-            ),
-            StopStep::Stopped => tr("Server stopped.", "Сервер остановлен."),
-            StopStep::Stopping => tr("Server is stopping…", "Сервер останавливается…"),
-            StopStep::OutcomeUnknown => tr(
-                "Stop result unknown. Check the server again.",
-                "Результат остановки неизвестен. Проверьте сервер снова.",
-            ),
-            StopStep::Protected { .. } => tr(
-                "The server cannot safely interrupt its work. Check active work and recovery in Server Settings.",
-                "Сервер не может безопасно прервать работу. Проверьте активные задачи и восстановление в настройках сервера.",
-            ),
-            StopStep::Unavailable => tr(
-                "Stopping is unavailable. Check the server again.",
-                "Остановка недоступна. Проверьте сервер снова.",
-            ),
+            StopStep::Replaced => labels.replaced,
+            StopStep::Stopped => labels.stopped_notice,
+            StopStep::Stopping => labels.stopping_notice,
+            StopStep::OutcomeUnknown => labels.outcome_unknown,
+            StopStep::Protected { .. } => labels.protected,
+            StopStep::Unavailable => labels.unavailable,
         };
         Update::Notice(message.into())
     }
@@ -75,7 +63,11 @@ pub(super) async fn serve(
     let mut explicit = true;
     loop {
         if explicit && !(first && reveal) {
-            updates.send(ui::menu(&MenuSummary::checking(), reveal))?;
+            updates.send(ui::menu(
+                ui::labels(config),
+                &MenuSummary::checking(),
+                reveal,
+            ))?;
         }
         let state = if expected.is_some() || guard_installation_command().is_ok() {
             observer.refresh().await
@@ -95,14 +87,14 @@ pub(super) async fn serve(
             _ => {}
         }
         if first && reveal {
-            updates.send(ui::menu(&MenuSummary::checking(), true))?;
+            updates.send(ui::menu(ui::labels(config), &MenuSummary::checking(), true))?;
         }
         first = false;
         if let Some(dialog) = &confirmation.dialog
             && let Err(step) = dialog.check(&state)
         {
             updates.send(Update::Dismiss)?;
-            updates.send(confirmation.show(step, false))?;
+            updates.send(confirmation.show(ui::labels(config), step, false))?;
         }
         let next = if explicit {
             super::super::menu::summary(config, &state).await
@@ -111,7 +103,7 @@ pub(super) async fn serve(
         };
         if explicit || next != summary {
             summary = next;
-            updates.send(ui::menu(&summary, false))?;
+            updates.send(ui::menu(ui::labels(config), &summary, false))?;
         }
         explicit = false;
         reveal = false;
@@ -131,7 +123,7 @@ pub(super) async fn serve(
                 Some(Action::Stop) => {
                     if confirmation.dialog.is_none() {
                         let step = summary.prepare_stop(&mut observer).await;
-                        updates.send(confirmation.show(step, false))?;
+                        updates.send(confirmation.show(ui::labels(config), step, false))?;
                     }
                 }
                 Some(Action::Cancel(id)) => {
@@ -140,7 +132,7 @@ pub(super) async fn serve(
                 Some(Action::Confirm(id)) => {
                     if let Some(dialog) = confirmation.take(id) {
                         let step = dialog.confirm(&mut observer).await;
-                        updates.send(confirmation.show(step, true))?;
+                        updates.send(confirmation.show(ui::labels(config), step, true))?;
                     }
                 }
                 Some(action @ (Action::Open | Action::Settings)) => {
@@ -150,12 +142,32 @@ pub(super) async fn serve(
                     #[cfg(not(target_os = "linux"))]
                     let opened = native::open_desktop(settings);
                     if opened.is_err() {
-                        updates.send(Update::Notice(tr("Could not open Svode. Check your Desktop installation.", "Не удалось открыть Svode. Проверьте установку приложения.").into()))?;
+                        updates.send(Update::Notice(ui::labels(config).open_failed.into()))?;
                     } else if expected.is_none() {
                         return Ok(());
                     }
                 }
             },
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn notices_use_the_dialog_language() {
+        let mut dialog = Confirmation::default();
+        for language in [&ui::EN, &ui::RU] {
+            assert_eq!(
+                dialog.show(language, StopStep::OutcomeUnknown, false),
+                Update::Notice(language.outcome_unknown.into())
+            );
+            assert_eq!(
+                dialog.show(language, StopStep::Stopped, false),
+                Update::Notice(language.stopped_notice.into())
+            );
         }
     }
 }

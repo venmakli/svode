@@ -6,12 +6,6 @@ typedef const char *(*Poll)(void *);
 typedef void (*Action)(void *, int32_t, uint64_t);
 enum { Refresh = 1, Open, Settings, Stop, Cancel, Confirm };
 
-bool svode_menu_russian(void) {
-    @autoreleasepool {
-        return [NSLocale.preferredLanguages.firstObject hasPrefix:@"ru"];
-    }
-}
-
 static id decode(const char *text) {
     NSData *data = [NSData dataWithBytes:text length:strlen(text)];
     return [NSJSONSerialization JSONObjectWithData:data options:NSJSONReadingFragmentsAllowed error:nil];
